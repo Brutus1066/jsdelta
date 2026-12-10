@@ -1,0 +1,101 @@
+# jsdelta
+
+Watch a website's JavaScript and get told once about each new API endpoint, even when its bundles are renamed on every deploy.
+
+![jsdelta reporting three new endpoints after a deploy](https://raw.githubusercontent.com/Brutus1066/jsdelta/main/docs/jsdelta.png)
+
+New features reach the JavaScript before anyone announces them: an admin route, a new API host, a GraphQL mutation. Tools that watch a fixed `main.js` stop working on the first deploy, because modern sites ship `main.3f9a1c.js` and rename it every time. jsdelta watches the page instead. Each run it finds the scripts the page loads now, follows them to their lazy-loaded chunks, reads the endpoints out of them and tells you only about the ones it has never seen. It is one program with one local file: no server, no database to set up.
+
+## Install
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Brutus1066/jsdelta/main/install.ps1 | iex
+```
+
+On Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Brutus1066/jsdelta/main/install.sh | sh
+```
+
+Both check the download's SHA-256 and put `jsdelta` on your PATH. Or use `cargo install jsdelta --locked` with Rust 1.89 or newer. Every release file has a signed build attestation: `gh attestation verify FILE --repo Brutus1066/jsdelta`.
+
+## Usage
+
+Look once, without watching:
+
+```sh
+jsdelta scan https://app.example.com            # every endpoint the scripts mention
+jsdelta scan https://app.example.com --files    # with the script each came from
+jsdelta scan https://app.example.com --json
+```
+
+Watch:
+
+```sh
+jsdelta add https://app.example.com             # records what exists now; only later endpoints are news
+jsdelta run                                     # look again, show what is new, send alerts
+jsdelta watch --every 6h                        # keep running, if you have no cron
+jsdelta seen --since 7d                         # what was new lately
+jsdelta list
+jsdelta remove https://app.example.com
+```
+
+```
+https://app.example.com/  3 new endpoints (2 scripts)
+  ! /api/admin/users/{}/impersonate  in /static/js/main.bbb222.js
+  ! graphql mutation DeleteTeam  in /static/js/9.beef01.chunk.js
+  ! https://internal-api.example.net/v2/export  in /static/js/9.beef01.chunk.js
+```
+
+`!` marks endpoints with words such as admin, internal, debug, upload, export or token in them, and they come first.
+
+If a programme asks you to identify your traffic, give the header; it goes to the watched host only, never to a CDN or anyone else, and only over the scheme you gave:
+
+```sh
+jsdelta add https://app.example.com -H "X-Bug-Bounty: yourname"
+```
+
+## Alerts
+
+```sh
+jsdelta notify add discord -        # then paste the webhook address
+jsdelta notify add slack -
+jsdelta notify add telegram - 123456789
+jsdelta notify add ntfy my-topic
+jsdelta notify add webhook https://example.net/hook
+jsdelta notify test
+```
+
+`-` reads the secret from the keyboard, so it stays out of your shell history. An endpoint stays queued until a service accepts the message holding it. Messages ask Discord, Slack and Telegram not to preview links, which would call the endpoints.
+
+## What it finds
+
+- Paths in string literals (`/api/v2/users`, `/teams/:slug/billing`), with template parts shown as `{}`.
+- API paths written without the leading slash (`api/...`, `v1/...`, `graphql`).
+- Full addresses, except documentation, social and well-known library links. `localhost` addresses are kept: they are often leftovers from development.
+- GraphQL operations, from `gql` text and from compiled Apollo and Relay documents.
+- Scripts named by `<script src>`, `<link rel="modulepreload">` and preloads, inline scripts and JSON data islands, then chunks named in the scripts, including webpack's chunk maps and Next.js build manifests.
+
+## What it does not do
+
+- It never runs the JavaScript. Endpoints built at run time from pieces it cannot see are missed.
+- It reads the page as a visitor without a login would, unless you give a header. Pages behind a login or a bot check show an error, not an empty result.
+- Analytics, ads and chat widget scripts are skipped; `--third-party` reads them too.
+- At most 400 scripts per page.
+- A page that names addresses on your own computer or private network cannot make jsdelta call them, unless the page you watch is there itself.
+- It does not test or call the endpoints it finds.
+
+Only watch sites you are allowed to test, and respect a programme's rules on automated traffic. A run asks for the page and its scripts once, as a browser would.
+
+## The file
+
+Everything is kept in one SQLite file in your user data folder, readable only by you on Linux. Set `JSDELTA_DB` or `--db` to use another. Webhook addresses and header values in it are secrets: on a shared computer keep it out of shared folders.
+
+Endpoints are never forgotten, so one that disappears and comes back is not news twice. Nothing counts as news until one complete look, with every script of the page read, has been recorded.
+
+## Licence
+
+MIT or Apache-2.0, as you like.
