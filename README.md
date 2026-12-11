@@ -1,5 +1,7 @@
 # jsdelta
 
+[![RepoShine 96/100](https://img.shields.io/badge/RepoShine-96%2F100-0b6e7a)](https://kindware.dev/reposhine/?repo=Brutus1066/jsdelta)
+
 Watch a website's JavaScript and get told once about each new API endpoint, even when its bundles are renamed on every deploy.
 
 ![jsdelta reporting three new endpoints after a deploy](https://raw.githubusercontent.com/Brutus1066/jsdelta/main/docs/jsdelta.png)
