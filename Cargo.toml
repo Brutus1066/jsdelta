@@ -1,6 +1,6 @@
 [package]
 name = "jsdelta"
-version = "0.1.1"
+version = "0.2.0"
 authors = ["LAZYFROG"]
 edition = "2024"
 rust-version = "1.89"
@@ -18,10 +18,12 @@ anstyle = "1.0.15"
 clap = { version = "4.6.10", features = ["derive"] }
 directories = "6.0.0"
 jiff = "1.1"
+kindware-core = "=0.3.0"
 regex = "1.13"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = "1.0.157"
-ureq = "3.6.0"
+# The address guard uses ureq's resolver hook, which is outside its semver promise.
+ureq = "=3.6.0"
 url = "2.5"
 
 [dev-dependencies]

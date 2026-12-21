@@ -52,7 +52,17 @@ https://app.example.com/  3 new endpoints (2 scripts)
   ! https://internal-api.example.net/v2/export  in /static/js/9.beef01.chunk.js
 ```
 
-`!` marks endpoints with words such as admin, internal, debug, upload, export or token in them, and they come first.
+`!` marks endpoints with a word such as admin, internal, debug, upload, export, token or key in them, and they come first. Whole words count, also inside names code uses (`resetPassword`, `apiKeys`), so `/api/keyboard-layouts`, `/blog/latest` and `https://example.dev` are not marked.
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | nothing new |
+| 3 | new endpoints (`run`, `add`) |
+| 2 | a page or one of its scripts could not be read, an alert was not delivered, or jsdelta could not run |
+
+`2` wins over `3`: news from a look that missed a script may not be all the news. `scan` exits with `0`, or `2` when a script could not be read; what it could not read is always written to standard error, also when the output goes to a file. These are the codes every Kindware tool uses.
 
 If a programme asks you to identify your traffic, give the header; it goes to the watched host only, never to a CDN or anyone else, and only over the scheme you gave:
 
@@ -87,7 +97,8 @@ jsdelta notify test
 - It reads the page as a visitor without a login would, unless you give a header. Pages behind a login or a bot check show an error, not an empty result.
 - Analytics, ads and chat widget scripts are skipped; `--third-party` reads them too.
 - At most 400 scripts per page.
-- A page that names addresses on your own computer or private network cannot make jsdelta call them, unless the page you watch is there itself.
+- A page cannot make jsdelta call addresses on your own computer or private network, unless the page you watch is there itself. This is checked when a name is resolved, so a public name that points to `127.0.0.1` or a cloud metadata address is refused as well. Behind a proxy (`HTTPS_PROXY`), the proxy resolves names, and only addresses written into a link are checked.
+- A script larger than 32 MB is not read, and the look counts as incomplete.
 - It does not test or call the endpoints it finds.
 
 Only watch sites you are allowed to test, and respect a programme's rules on automated traffic. A run asks for the page and its scripts once, as a browser would.

@@ -68,15 +68,9 @@ pub struct EndpointRow {
     pub file: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Channel {
-    pub id: i64,
-    pub kind: String,
-    /// A webhook address or token: secret, never printed in full.
-    pub target: String,
-    /// Such as a Telegram chat id or an ntfy server.
-    pub extra: String,
-}
+/// Where alerts go: a webhook address or token (secret, never printed in
+/// full), and such as a Telegram chat id or an ntfy server.
+pub use kindware_core::alert::Channel;
 
 /// Held for as long as a run lasts, so that two cannot overlap.
 pub struct RunLock(#[allow(dead_code)] File);
@@ -187,6 +181,15 @@ impl Store {
         let rows = statement
             .query_map([], |row| {
                 let headers: String = row.get(6)?;
+                // Dropping them would send requests without a header a
+                // programme asked for, so a damaged list is an error.
+                let headers = serde_json::from_str(&headers).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
                 Ok(TargetRow {
                     url: row.get(0)?,
                     added: row.get(1)?,
@@ -194,7 +197,7 @@ impl Store {
                     last_check: row.get(3)?,
                     last_problem: row.get(4)?,
                     scripts: row.get(5)?,
-                    headers: serde_json::from_str(&headers).unwrap_or_default(),
+                    headers,
                     endpoints: row.get(7)?,
                 })
             })
@@ -453,6 +456,18 @@ mod tests {
         assert_eq!((row.endpoints, row.scripts), (3, 3));
         assert!(store.remove_target(t).unwrap());
         assert!(store.targets().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_damaged_header_list_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s.db")).unwrap();
+        store.add_target("https://a.example/", &[], "now").unwrap();
+        store
+            .db
+            .execute("UPDATE targets SET headers = 'not json'", [])
+            .unwrap();
+        assert!(store.targets().is_err());
     }
 
     #[test]

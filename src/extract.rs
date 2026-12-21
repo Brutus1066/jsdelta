@@ -265,40 +265,55 @@ const ASSETS: &[&str] = &[
     "cjs", "ts", "tsx", "jsx", "vue", "md", "pdf", "zip", "gz", "dtd", "xsd", "html", "htm",
 ];
 
-/// Words that make an endpoint worth reading first.
+/// Words that make an endpoint worth reading first. A word of the endpoint
+/// must be one of these, or start with one ending in `*`: `keys` and
+/// `apikey` count, `keyboard` and `latest` do not.
 const INTERESTING: &[&str] = &[
-    "admin",
+    "admin*",
+    "administrator",
     "internal",
-    "debug",
+    "debug*",
     "staging",
-    "/dev",
+    "dev",
     "test",
+    "tests",
+    "testing",
     "beta",
     "private",
-    "secret",
-    "token",
-    "password",
+    "secret*",
+    "token*",
+    "password*",
+    "passwd",
     "reset",
-    "invite",
-    "upload",
-    "export",
+    "invite*",
+    "invitation*",
+    "upload*",
+    "export*",
     "import",
-    "impersonat",
+    "imports",
+    "impersonat*",
     "sudo",
     "role",
-    "permission",
+    "roles",
+    "permission*",
     "billing",
-    "payment",
+    "payment*",
     "graphql",
-    "backup",
-    "config",
+    "backup*",
+    "config*",
+    "configuration",
     "console",
     "metrics",
     "actuator",
-    "swagger",
+    "swagger*",
     "openapi",
-    "webhook",
+    "webhook*",
     "key",
+    "keys",
+    "apikey*",
+    "credential*",
+    "superuser",
+    "phpmyadmin",
 ];
 
 fn host_in(host: &str, list: &[&str]) -> bool {
@@ -311,8 +326,58 @@ pub fn is_third_party(url: &Url) -> bool {
 }
 
 pub fn is_interesting(endpoint: &str) -> bool {
-    let lower = endpoint.to_ascii_lowercase();
-    INTERESTING.iter().any(|w| lower.contains(w))
+    words(&judged_part(endpoint)).iter().any(|word| {
+        INTERESTING.iter().any(|w| match w.strip_suffix('*') {
+            Some(stem) => word.starts_with(stem),
+            None => word == w,
+        })
+    })
+}
+
+/// What words are read from: a full address without its scheme and without
+/// the last label of its host, so that `https://kindware.dev` is not "dev"
+/// while `https://dev.example.com` is.
+fn judged_part(endpoint: &str) -> String {
+    if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+        return endpoint.to_string();
+    }
+    let Ok(url) = Url::parse(endpoint) else {
+        return endpoint.to_string();
+    };
+    let host = url.host_str().unwrap_or("");
+    let host = match host.rsplit_once('.') {
+        Some((rest, _)) if url.domain().is_some() => rest,
+        _ => host,
+    };
+    let mut out = format!("{host} {}", url.path());
+    if let Some(query) = url.query() {
+        out.push('?');
+        out.push_str(query);
+    }
+    out
+}
+
+/// The words of an endpoint, lower case: split at anything that is not a
+/// letter or digit, and where a lower-case letter meets an upper-case one
+/// (`resetPassword`, `ApiKey`), so the names code uses read as words too.
+fn words(endpoint: &str) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut word = String::new();
+    let mut last_lower = false;
+    for c in endpoint.chars() {
+        if !c.is_ascii_alphanumeric() {
+            all.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+            last_lower = false;
+            continue;
+        }
+        if c.is_ascii_uppercase() && last_lower {
+            all.push(std::mem::take(&mut word));
+        }
+        last_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        word.push(c.to_ascii_lowercase());
+    }
+    all.extend((!word.is_empty()).then_some(word));
+    all
 }
 
 fn first(captures: &regex::Captures, groups: &[usize]) -> Option<String> {
@@ -322,12 +387,46 @@ fn first(captures: &regex::Captures, groups: &[usize]) -> Option<String> {
         .map(|m| decode_entities(m.as_str().trim()))
 }
 
+/// The character references an attribute may hold, decoded in one pass, so
+/// that `&amp;quot;` stays `&quot;` as the browser reads it.
 fn decode_entities(text: &str) -> String {
-    text.replace("&amp;", "&")
-        .replace("&#38;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#x2F;", "/")
-        .replace("&#47;", "/")
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let decoded = rest.find(';').filter(|&end| end <= 10).and_then(|end| {
+            let name = &rest[1..end];
+            let c = match name {
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                _ => {
+                    let number = name.strip_prefix('#')?;
+                    let code = match number.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                        None => number.parse().ok()?,
+                    };
+                    char::from_u32(code).filter(|c| !c.is_control())
+                }
+            };
+            c.map(|c| (c, end))
+        });
+        match decoded {
+            Some((c, end)) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Resolves a reference to a web address, which must be http or https.
@@ -703,7 +802,52 @@ mod tests {
 
     #[test]
     fn interesting_words_are_marked() {
-        assert!(is_interesting("/api/admin/users"));
-        assert!(!is_interesting("/api/products"));
+        for yes in [
+            "/api/admin/users",
+            "/api/administrators",
+            "/v1/apiKeys",
+            "/api/keys/rotate",
+            "/auth/resetPassword",
+            "/api/users/{}/impersonate",
+            "/dev/flags",
+            "graphql mutation DeleteTeam",
+            "https://internal-api.example.net/v2/export",
+            "/api/test",
+            "/billing/invoices",
+            "https://dev.example.com/api",
+            "https://api.example.net/v1/tokens",
+        ] {
+            assert!(is_interesting(yes), "{yes}");
+        }
+        for no in [
+            "/api/products",
+            "/api/keyboard-layouts",
+            "/blog/latest",
+            "/api/contests",
+            "/api/devices",
+            "/api/presets",
+            "/api/important-dates",
+            "/api/controllers",
+            "/api/monkeys",
+            "/api/attestations",
+            "https://kindware.dev",
+            "https://example.dev/api/products",
+            "https://app.example.test/x",
+            "http://localhost:8080/api/users",
+        ] {
+            assert!(!is_interesting(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn character_references_are_read_once() {
+        assert_eq!(decode_entities("/a?x=1&amp;y=2"), "/a?x=1&y=2");
+        assert_eq!(decode_entities("&amp;quot;"), "&quot;");
+        assert_eq!(decode_entities("&#x2F;api&#47;v1"), "/api/v1");
+        assert_eq!(
+            decode_entities("a&b; &unknown; &#0; &"),
+            "a&b; &unknown; &#0; &"
+        );
+        assert_eq!(decode_entities("&lt;&gt;&apos;"), "<>'");
     }
 }

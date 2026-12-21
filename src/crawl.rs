@@ -48,34 +48,24 @@ impl Crawl {
     }
 }
 
-/// An address on this computer or a private network. A watched page must not
-/// be able to make jsdelta call services there, unless it is there itself.
+/// An address on this computer or a private network, as written in the
+/// address. A watched page must not be able to make jsdelta call services
+/// there, unless it is there itself. Names that only resolve to such an
+/// address are stopped where they are resolved (see `http`).
 pub fn is_private(url: &Url) -> bool {
-    use std::net::IpAddr;
+    use kindware_core::net::not_public;
     match url.host() {
         Some(url::Host::Domain(name)) => {
             let name = name.to_ascii_lowercase();
-            name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local")
+            let name = name.trim_end_matches('.');
+            name == "localhost"
+                || name.ends_with(".localhost")
+                || name.ends_with(".local")
+                || name.ends_with(".internal")
+                || name.ends_with(".home.arpa")
         }
-        Some(url::Host::Ipv4(ip)) => {
-            let ip = IpAddr::V4(ip);
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || match ip {
-                    IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_broadcast(),
-                    IpAddr::V6(_) => false,
-                }
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            let first = ip.segments()[0];
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
-                || ip
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_private() || v4.is_link_local())
-        }
+        Some(url::Host::Ipv4(ip)) => not_public(ip.into()).is_some(),
+        Some(url::Host::Ipv6(ip)) => not_public(ip.into()).is_some(),
         None => true,
     }
 }
@@ -189,11 +179,15 @@ pub fn crawl(web: &dyn Web, target: &Url, settings: &Settings) -> Result<Crawl, 
     for endpoint in extract::endpoints(&page.inline) {
         crawl.found.insert(endpoint, page_url.to_string());
     }
-    let named: Vec<Url> = page
+    let mut named: Vec<Url> = page
         .scripts
         .into_iter()
         .filter(|u| settings.third_party || !extract::is_third_party(u))
         .collect();
+    if named.len() > MAX_FILES {
+        named.truncate(MAX_FILES);
+        crawl.capped = true;
+    }
     let mut seen: BTreeSet<Url> = named.iter().cloned().collect();
     let mut level = named.clone();
     for _ in 0..MAX_DEPTH {
@@ -344,9 +338,16 @@ mod tests {
         assert_eq!(crawl.missed.len(), 2);
         for private in [
             "http://localhost/",
+            "http://localhost./",
             "http://10.0.0.5/",
+            "http://100.64.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://0.0.0.0/",
             "http://[::1]/",
             "http://[fd00::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://printer.home.arpa/",
+            "http://metadata.google.internal/",
         ] {
             assert!(is_private(&Url::parse(private).unwrap()), "{private}");
         }

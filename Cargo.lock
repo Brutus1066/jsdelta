@@ -536,19 +536,31 @@ dependencies = [
 
 [[package]]
 name = "jsdelta"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anstream",
  "anstyle",
  "clap",
  "directories",
  "jiff",
+ "kindware-core",
  "regex",
  "rusqlite",
  "serde_json",
  "tempfile",
  "ureq",
  "url",
+]
+
+[[package]]
+name = "kindware-core"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a0f181ce44a012f48cedcefc4a701215f7550b4fcad374fe91c4413c7afd896"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

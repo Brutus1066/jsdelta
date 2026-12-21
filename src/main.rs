@@ -1,10 +1,11 @@
 use clap::{Args, Parser, Subcommand};
-use jsdelta::check::{self, Outcome};
+use jsdelta::check::{self, Outcome, State};
 use jsdelta::crawl::{self, Settings};
-use jsdelta::http::Https;
-use jsdelta::notify::{self, Kind};
+use jsdelta::http::{self, Https};
+use jsdelta::notify::{self, Delivery, Kind};
 use jsdelta::report;
 use jsdelta::store::{Store, TargetRow};
+use kindware_core::{alert, exit};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,7 +24,10 @@ use url::Url;
   jsdelta notify add discord -        (then paste the address)
   jsdelta run
   jsdelta watch --every 6h
-  jsdelta seen --since 7d"
+  jsdelta seen --since 7d
+
+Exit codes: 0 nothing new, 3 new endpoints, 2 a page or script could not be
+read or an alert was not delivered."
 )]
 struct Cli {
     /// The file jsdelta keeps everything in [env: JSDELTA_DB]
@@ -180,19 +184,34 @@ fn header(text: &str) -> Result<(String, String), String> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(text) => {
+        Ok((text, code)) => {
             let mut out = anstream::stdout().lock();
             let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
-            ExitCode::SUCCESS
+            code
         }
         Err(text) => {
             let _ = writeln!(anstream::stderr(), "error: {}", report::clean(&text));
-            ExitCode::from(2)
+            exit::could_not_run()
         }
     }
 }
 
-fn run(cli: Cli) -> Result<String, String> {
+/// Output, and the exit code: something could not be read or delivered (2),
+/// else something new (3), else nothing (0).
+fn judged(text: String, outcomes: &[Outcome], sent: &[Delivery]) -> (String, ExitCode) {
+    let unchecked = outcomes
+        .iter()
+        .any(|o| o.state != State::Checked || o.waiting)
+        || sent.iter().any(|d| d.problem.is_some());
+    let changed = outcomes.iter().any(|o| !o.new.is_empty());
+    (text, exit::summary(false, unchecked, changed))
+}
+
+fn done(text: String) -> Result<(String, ExitCode), String> {
+    Ok((text, ExitCode::SUCCESS))
+}
+
+fn run(cli: Cli) -> Result<(String, ExitCode), String> {
     let open = || {
         let path = match &cli.db {
             Some(path) => path.clone(),
@@ -223,8 +242,9 @@ fn run(cli: Cli) -> Result<String, String> {
                 ));
                 let outcomes = look(&mut store, &rows, options.third_party)?;
                 out.push_str(&report::run_text(&outcomes));
+                return Ok(judged(out, &outcomes, &[]));
             }
-            Ok(out)
+            done(out)
         }
         Command::Remove { pages } => {
             let store = open()?;
@@ -238,11 +258,11 @@ fn run(cli: Cli) -> Result<String, String> {
                 };
                 out.push_str(&format!("{page} {text}.\n"));
             }
-            Ok(out)
+            done(out)
         }
         Command::List { json } => {
             let rows = open()?.targets()?;
-            Ok(if json {
+            done(if json {
                 report::targets_json(&rows)
             } else {
                 report::targets_text(&rows)
@@ -254,7 +274,7 @@ fn run(cli: Cli) -> Result<String, String> {
             let round = open().and_then(|mut store| run_once(&mut store, third_party, false));
             let mut out = anstream::stdout().lock();
             let _ = match round {
-                Ok(text) => write!(out, "--- {}\n{text}", now()),
+                Ok((text, _)) => write!(out, "--- {}\n{text}", now()),
                 Err(why) => writeln!(out, "--- {}\nerror: {}", now(), report::clean(&why)),
             };
             let _ = out.flush();
@@ -266,7 +286,7 @@ fn run(cli: Cli) -> Result<String, String> {
             let since = since_time(&since)?;
             let page = page.map(|p| p.to_string());
             let rows = open()?.seen(page.as_deref(), &since)?;
-            Ok(if json {
+            done(if json {
                 report::seen_json(&rows)
             } else {
                 report::seen_text(&rows)
@@ -288,40 +308,61 @@ fn settings(headers: &[(String, String)], third_party: bool) -> Settings {
     }
 }
 
+/// A client for one watched page: it may reach a private network only when
+/// that page is there itself.
+fn client(page: &Url) -> Https {
+    Https::for_pages(Duration::from_secs(60), http::is_private_target(page))
+}
+
 fn look(store: &mut Store, rows: &[TargetRow], third_party: bool) -> Result<Vec<Outcome>, String> {
-    let web = Https::new(Duration::from_secs(60), true);
     let mut outcomes = Vec::new();
     for row in rows {
         let url = Url::parse(&row.url).map_err(|e| e.to_string())?;
-        let result = crawl::crawl(&web, &url, &settings(&row.headers, third_party));
+        let result = crawl::crawl(&client(&url), &url, &settings(&row.headers, third_party));
         outcomes.push(check::apply(store, row, result, &now())?);
     }
     Ok(outcomes)
 }
 
-fn run_once(store: &mut Store, third_party: bool, json: bool) -> Result<String, String> {
+fn run_once(
+    store: &mut Store,
+    third_party: bool,
+    json: bool,
+) -> Result<(String, ExitCode), String> {
     let _lock = store.lock()?;
     let rows = store.targets()?;
     if !rows.is_empty() {
         progress(&format!("Looking at {}...", plural(rows.len(), "page")));
     }
     let outcomes = look(store, &rows, third_party)?;
-    let web = Https::new(Duration::from_secs(30), true);
+    let web = Https::for_alerts(Duration::from_secs(30));
     let sent = notify::send_pending(store, &web)?;
-    Ok(if json {
+    let text = if json {
         report::run_json(&outcomes, &sent, &now())
     } else {
         report::run_text(&outcomes) + &report::deliveries_text(&sent)
-    })
+    };
+    Ok(judged(text, &outcomes, &sent))
 }
 
-fn scan(page: &Url, options: &Options, files: bool, json: bool) -> Result<String, String> {
-    let web = Https::new(Duration::from_secs(60), true);
+fn scan(
+    page: &Url,
+    options: &Options,
+    files: bool,
+    json: bool,
+) -> Result<(String, ExitCode), String> {
     progress(&format!("Reading {page} and its scripts..."));
-    let crawl = crawl::crawl(&web, page, &settings(&options.headers, options.third_party))?;
+    let settings = settings(&options.headers, options.third_party);
+    let crawl = crawl::crawl(&client(page), page, &settings)?;
+    // Said even when the output goes to a file: the list is not complete.
     for missed in &crawl.missed {
-        progress(&format!("could not read {missed}"));
+        note(&format!("could not read {missed}"));
     }
+    let code = if crawl.complete() {
+        ExitCode::SUCCESS
+    } else {
+        exit::could_not_run()
+    };
     if json {
         let list: Vec<serde_json::Value> = crawl
             .found
@@ -334,7 +375,7 @@ fn scan(page: &Url, options: &Options, files: bool, json: bool) -> Result<String
                 })
             })
             .collect();
-        return Ok(format!("{:#}\n", serde_json::Value::Array(list)));
+        return Ok((format!("{:#}\n", serde_json::Value::Array(list)), code));
     }
     let mut out = String::new();
     let mut rows: Vec<(&String, &String)> = crawl.found.iter().collect();
@@ -350,15 +391,15 @@ fn scan(page: &Url, options: &Options, files: bool, json: bool) -> Result<String
         plural(crawl.scripts, "script")
     ));
     if crawl.capped {
-        progress(&format!(
+        note(&format!(
             "only the first {} scripts were read",
             crawl::MAX_FILES
         ));
     }
-    Ok(out)
+    Ok((out, code))
 }
 
-fn notify_command(store: &Store, command: Notify) -> Result<String, String> {
+fn notify_command(store: &Store, command: Notify) -> Result<(String, ExitCode), String> {
     match command {
         Notify::Add(add) => {
             let (kind, first, second) = match add {
@@ -370,13 +411,13 @@ fn notify_command(store: &Store, command: Notify) -> Result<String, String> {
             };
             let (target, extra) = notify::validate(kind, &first, &second)?;
             let id = store.add_channel(kind.id(), &target, &extra)?;
-            Ok(format!(
+            done(format!(
                 "Added {} #{id}. Endpoints found from now on are sent there. Try it: jsdelta notify test\n",
                 kind.id()
             ))
         }
-        Notify::List => Ok(report::channels_text(&store.channels()?)),
-        Notify::Remove { id } => Ok(if store.remove_channel(id)? {
+        Notify::List => done(report::channels_text(&store.channels()?)),
+        Notify::Remove { id } => done(if store.remove_channel(id)? {
             format!("Removed #{id}.\n")
         } else {
             format!("There is no #{id}.\n")
@@ -384,9 +425,9 @@ fn notify_command(store: &Store, command: Notify) -> Result<String, String> {
         Notify::Test => {
             let channels = store.channels()?;
             if channels.is_empty() {
-                return Ok(report::channels_text(&channels));
+                return done(report::channels_text(&channels));
             }
-            let web = Https::new(Duration::from_secs(30), true);
+            let web = Https::for_alerts(Duration::from_secs(30));
             let mut out = String::new();
             let mut failed = Vec::new();
             for c in &channels {
@@ -396,7 +437,7 @@ fn notify_command(store: &Store, command: Notify) -> Result<String, String> {
                 }
             }
             if failed.is_empty() {
-                Ok(out)
+                done(out)
             } else {
                 Err(failed.join("; "))
             }
@@ -407,17 +448,7 @@ fn notify_command(store: &Store, command: Notify) -> Result<String, String> {
 /// `-` reads the value from standard input, which keeps it out of the shell
 /// history.
 fn secret(value: String) -> Result<String, String> {
-    if value != "-" {
-        return Ok(value);
-    }
-    if std::io::stdin().is_terminal() {
-        eprint!("Paste it and press Enter: ");
-    }
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| format!("could not read it: {e}"))?;
-    Ok(line.trim().to_string())
+    alert::secret(value)
 }
 
 fn every(text: &str) -> Result<Duration, String> {
@@ -464,6 +495,12 @@ fn progress(text: &str) {
     if std::io::stderr().is_terminal() {
         eprintln!("{}", report::clean(text));
     }
+}
+
+/// Something the reader must know, such as a script that could not be read:
+/// always on standard error, so a cron mail or a log keeps it too.
+fn note(text: &str) {
+    eprintln!("note: {}", report::clean(text));
 }
 
 #[cfg(test)]
