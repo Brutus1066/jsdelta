@@ -347,11 +347,6 @@ pub fn webpack_chunks(code: &Code) -> BTreeSet<String> {
         let Some(parts) = parts(code, start) else {
             continue;
         };
-        let ends_in_js = matches!(parts.last(), Some(Part::Fixed(end))
-            if end.ends_with(".js") || end.ends_with(".mjs"));
-        if !ends_in_js {
-            continue;
-        }
         let mut ids: BTreeSet<&String> = BTreeSet::new();
         let mut every_id_listed = false;
         for part in &parts {
@@ -374,7 +369,11 @@ pub fn webpack_chunks(code: &Code) -> BTreeSet<String> {
                     Part::Table(table, false) => table.get(id).map(String::as_str),
                 })
                 .collect();
-            found.extend(name);
+            // `main.js?v=9f3a` is a script too; style sheets are named alike.
+            found.extend(name.filter(|name| {
+                let file = name.split('?').next().unwrap_or("");
+                file.ends_with(".js") || file.ends_with(".mjs")
+            }));
         }
     }
     found
@@ -447,6 +446,10 @@ fn part<'a>(
         }
         Kind::Punct if code.is(at, "(") => {
             let close = code.pair(at)?;
+            if code.is(at + 2, "===") {
+                let (table, name) = compared(code, at + 1, close)?;
+                return Some((Some(Part::Table(table, true)), Some(name), close + 1));
+            }
             let (inner, name, after) = if code.is(at + 1, "{") && code.pair(at + 1)? + 1 == close {
                 // `({...})[e]`
                 return looked_up(code, table(code, at + 1, close - 1)?, close + 1);
@@ -457,6 +460,35 @@ fn part<'a>(
         }
         _ => None,
     }
+}
+
+/// `e===12?"admin":e===87?"team":e`, which newer versions write for a short
+/// table of names.
+fn compared<'a>(
+    code: &Code<'a>,
+    mut at: usize,
+    close: usize,
+) -> Option<(BTreeMap<String, String>, &'a str)> {
+    let mut table = BTreeMap::new();
+    let name = code.raw(at);
+    while at < close {
+        if !code.is_word(at, name) {
+            return None;
+        }
+        if at + 1 == close {
+            return Some((table, name));
+        }
+        let shaped = code.is(at + 1, "===")
+            && code.is(at + 3, "?")
+            && code.kind(at + 4) == Some(Kind::Text)
+            && code.is(at + 5, ":");
+        if !shaped {
+            return None;
+        }
+        table.insert(id(code, at + 2)?, code.value(at + 4));
+        at += 6;
+    }
+    None
 }
 
 /// `[e]` or `[e]||e` after a table.
@@ -557,6 +589,17 @@ mod tests {
         assert_eq!(
             files(r#"r.u=e=>"c/"+(({12:"x"})[e]||e)+"-"+({12:"9f",1e3:"a1"})[e]+".js""#),
             ["c/1000-a1.js", "c/x-9f.js"]
+        );
+        // webpack 5.114, and a hash that is not part of the name.
+        assert_eq!(
+            files(
+                r#"r.u=e=>"js/"+(e===12?"admin":e===5?"team":e)+"."+{5:"b2",12:"9f",87:"a1"}[e]+".js""#
+            ),
+            ["js/87.a1.js", "js/admin.9f.js", "js/team.b2.js"]
+        );
+        assert_eq!(
+            files(r#"r.u=function(e){return"x/"+(e===6?"staff":e)+".js?v="+{4:"43",6:"e6"}[e]}"#),
+            ["x/4.js?v=43", "x/staff.js?v=e6"]
         );
         // webpack 4.
         assert_eq!(

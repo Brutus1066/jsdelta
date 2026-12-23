@@ -16,8 +16,10 @@ Reading scripts:
 - The HTTP method is shown when the call says it: `/api/users/{}  DELETE`.
 - `ws://` and `wss://` addresses, GraphQL operations Relay left on the server, and constants in
   `JSON.parse('...')`.
-- Webpack chunks that have a name are asked for by that name, not by their number, and from
-  webpack's public path when it is on another host.
+- Webpack chunks are found however webpack 4 and 5 write their names, up to 5.114: with a name or
+  a number, any separator, the hash in the query. They come from webpack's public path when that
+  is on another host.
+- Paths Next.js uses for itself, such as `/_next/data/`, are left out.
 - Chunks named in inline scripts are followed, also in what Next.js streams to the page.
 - Scripts in HTML comments and in `data-src` are no longer asked for.
 

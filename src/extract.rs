@@ -234,6 +234,21 @@ const PAGE_HOSTS: &[&str] = &[
     "press",
 ];
 
+/// First parts of paths a framework uses for itself. They change with its
+/// version, not with the site.
+const FRAMEWORK_PATHS: &[&str] = &[
+    "_next",
+    "_app",
+    "_document",
+    "_error",
+    "_global-error",
+    "_not-found",
+    "_head",
+    "_index",
+    "_tree",
+    "ROOT",
+];
+
 /// First parts of paths that are pages for people, on any host.
 const PAGE_PATHS: &[&str] = &[
     "docs",
@@ -563,11 +578,12 @@ fn is_path(path: &str) -> bool {
         return false;
     }
     let bare = path.split('?').next().unwrap_or(path);
+    let first = bare.split('/').nth(1).unwrap_or("");
     let last = bare.rsplit('/').next().unwrap_or("");
     let extension = last.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     path.len() >= 3
         && path.chars().all(allowed)
-        && !path.starts_with("//")
+        && !FRAMEWORK_PATHS.contains(&first)
         && !path.contains("//")
         && !path.contains("..")
         // At least one part of the path that reads like a word.
@@ -674,7 +690,7 @@ mod tests {
             l="application/json";m="/node_modules/x";n="Hello world";o="../x/y";
             p="/g,";q="/,alias:";r="/ROOT/node_modules/.pnpm/next";s="https://docs.example.net/x";
             t="https://www.example.net/pricing/";u="https://app.example.net${ue(e,";v="https://{}--{}.{}";
-            w="https://x.com/someone";x="/"+a+"/"+b;y=`${a}/${b}`;/* "/api/comment" */z=/"\/api\/regex"/;"#;
+            w="https://x.com/someone";x="/"+a+"/"+b;y=`${a}/${b}`;n1="/_next/data/";n2="/_app";/* "/api/comment" */z=/"\/api\/regex"/;"#;
         assert_eq!(found(js), Vec::<String>::new());
     }
 

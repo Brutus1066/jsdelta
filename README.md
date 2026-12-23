@@ -109,7 +109,7 @@ jsdelta notify test
 - GraphQL operations, from `gql` text and from compiled Apollo and Relay documents.
 - Scripts named by `<script src>`, `<link rel="modulepreload">` and preloads, inline scripts and JSON data islands, then chunks named in the scripts, including webpack's chunk maps and Next.js build manifests.
 
-Scripts are split into tokens as JavaScript defines them, so a quote in a comment or a regular expression hides nothing. On 11 bundles of 0.8 to 27 MB (VS Code, TypeScript, Playwright and others) it finds exactly the strings and regular expressions the acorn parser finds.
+Scripts are split into tokens as JavaScript defines them, so a quote in a comment or a regular expression hides nothing. On 11 bundles of 0.8 to 27 MB (VS Code, TypeScript, Playwright and others) it finds exactly the strings and regular expressions the acorn parser finds. Lazy-loaded chunks are tested on apps built with webpack 5.114, Next.js 16.5 (Turbopack and webpack), Vite 6 and 8 and esbuild 0.28.
 
 ## What it does not do
 
