@@ -1,18 +1,18 @@
 //! Reading one watched page and every script it loads, as a browser would
 //! fetch them. Nothing is run.
 
-use crate::extract;
+use crate::extract::{self, Endpoints};
 use crate::http::{Web, get_patiently};
+use crate::{expression, html, js};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use url::Url;
 
-/// Scripts read for one page at most; a few hundred chunks is a big app.
-pub const MAX_FILES: usize = 400;
-/// Page, script, chunk, and chunks that chunks load.
-const MAX_DEPTH: usize = 4;
+/// Scripts asked for on one page at most, unless you say otherwise; a few
+/// hundred chunks is a big app.
+pub const MAX_SCRIPTS: usize = 1000;
 const WORKERS: usize = 6;
 const MAX_REDIRECTS: usize = 5;
 const WAITS: [Duration; 2] = if cfg!(test) {
@@ -21,30 +21,68 @@ const WAITS: [Duration; 2] = if cfg!(test) {
     [Duration::from_secs(3), Duration::from_secs(10)]
 };
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Settings {
     /// Sent to the watched host only, never to a CDN or anyone else.
     pub headers: Vec<(String, String)>,
     /// Also read analytics, ads and widget scripts.
     pub third_party: bool,
+    pub max_scripts: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            headers: Vec::new(),
+            third_party: false,
+            max_scripts: MAX_SCRIPTS,
+        }
+    }
+}
+
+/// Where an endpoint was read, and how it is called there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// The first file that mentions it.
+    pub file: String,
+    /// HTTP methods, as far as the code says.
+    pub methods: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
 pub struct Crawl {
-    /// Every endpoint, with the first file it was read from.
-    pub found: BTreeMap<String, String>,
+    pub found: BTreeMap<String, Found>,
     /// Scripts read.
     pub scripts: usize,
-    /// Scripts the page names that could not be read.
+    /// Scripts that could not be read.
     pub missed: Vec<String>,
-    /// More scripts than `MAX_FILES` were named.
-    pub capped: bool,
+    /// Set when there were more scripts than this limit.
+    pub capped: Option<usize>,
 }
 
 impl Crawl {
-    /// The page and every script it names were read.
+    /// The page and every script it loads were read.
     pub fn complete(&self) -> bool {
-        self.missed.is_empty()
+        self.missed.is_empty() && self.capped.is_none()
+    }
+
+    /// What is missing from this look, for people.
+    pub fn problem(&self) -> Option<String> {
+        const NAMED: usize = 5;
+        let mut parts = Vec::new();
+        if !self.missed.is_empty() {
+            let mut names = self.missed[..self.missed.len().min(NAMED)].join(", ");
+            if self.missed.len() > NAMED {
+                names.push_str(&format!(" and {} more", self.missed.len() - NAMED));
+            }
+            parts.push(format!("could not read {names}"));
+        }
+        if let Some(limit) = self.capped {
+            parts.push(format!(
+                "only the first {limit} scripts were read; raise it with --max-scripts"
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 }
 
@@ -129,43 +167,85 @@ pub fn short(file: &str, target: &Url) -> String {
     }
 }
 
-struct Read {
-    url: Url,
-    result: Result<String, String>,
+/// Why a script was not read.
+enum Missed {
+    /// The server has no such script. For a guessed name that is an answer.
+    NoSuchScript(String),
+    /// It could not be asked, so nobody knows what is in it.
+    Failed(String),
 }
 
-/// Fetches a list of scripts, several at a time. The answers keep the order
+struct Script {
+    endpoints: Endpoints,
+    chunks: BTreeSet<Url>,
+}
+
+fn read(
+    web: &dyn Web,
+    url: &Url,
+    target: &Url,
+    settings: &Settings,
+    hosts: &BTreeSet<String>,
+) -> Result<Script, Missed> {
+    let (_, reply) = fetch(web, url, target, settings).map_err(Missed::Failed)?;
+    match reply.status {
+        200..300 => {}
+        // Storage services answer 403 for a file that does not exist.
+        403 | 404 | 410 => return Err(Missed::NoSuchScript(format!("HTTP {}", reply.status))),
+        other => return Err(Missed::Failed(format!("HTTP {other}"))),
+    }
+    if !extract::is_script(&reply.body, reply.content_type.as_deref()) {
+        let why = "not a script (the server sent a web page)";
+        return Err(Missed::NoSuchScript(why.into()));
+    }
+    let js = String::from_utf8_lossy(&reply.body);
+    Ok(Script {
+        endpoints: extract::endpoints(&js),
+        chunks: extract::chunks(&js, url, hosts),
+    })
+}
+
+/// Reads a list of scripts, several at a time. The answers keep the order
 /// of the list, so a run always credits an endpoint to the same file.
-fn read_all(web: &dyn Web, urls: &[Url], target: &Url, settings: &Settings) -> Vec<Read> {
+fn read_all(
+    web: &dyn Web,
+    urls: &[Url],
+    target: &Url,
+    settings: &Settings,
+    hosts: &BTreeSet<String>,
+) -> Vec<Result<Script, Missed>> {
     let next = AtomicUsize::new(0);
-    let done: Mutex<Vec<(usize, Read)>> = Mutex::new(Vec::new());
+    let done = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..WORKERS.min(urls.len()) {
             scope.spawn(|| {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(url) = urls.get(index) else { break };
-                    let result = fetch(web, url, target, settings).and_then(|(_, reply)| {
-                        if !(200..300).contains(&reply.status) {
-                            return Err(format!("HTTP {}", reply.status));
-                        }
-                        if !extract::is_script(&reply.body, reply.content_type.as_deref()) {
-                            return Err("not a script (the server sent a web page)".into());
-                        }
-                        Ok(String::from_utf8_lossy(&reply.body).into_owned())
-                    });
-                    let read = Read {
-                        url: url.clone(),
-                        result,
-                    };
-                    done.lock().expect("no worker panics").push((index, read));
+                    let result = read(web, url, target, settings, hosts);
+                    done.lock().expect("no worker panics").push((index, result));
                 }
             });
         }
     });
     let mut done = done.into_inner().expect("no worker panics");
     done.sort_by_key(|(index, _)| *index);
-    done.into_iter().map(|(_, read)| read).collect()
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
+impl Crawl {
+    pub(crate) fn add(&mut self, endpoints: Endpoints, file: &str) {
+        for (endpoint, methods) in endpoints {
+            self.found
+                .entry(endpoint)
+                .or_insert_with(|| Found {
+                    file: file.to_string(),
+                    methods: BTreeSet::new(),
+                })
+                .methods
+                .extend(methods);
+        }
+    }
 }
 
 pub fn crawl(web: &dyn Web, target: &Url, settings: &Settings) -> Result<Crawl, String> {
@@ -174,59 +254,70 @@ pub fn crawl(web: &dyn Web, target: &Url, settings: &Settings) -> Result<Crawl, 
         return Err(format!("the page answered HTTP {}", reply.status));
     }
     let html = String::from_utf8_lossy(&reply.body);
-    let page = extract::page(&html, &page_url);
-    let mut crawl = Crawl::default();
-    for endpoint in extract::endpoints(&page.inline) {
-        crawl.found.insert(endpoint, page_url.to_string());
-    }
-    let mut named: Vec<Url> = page
-        .scripts
-        .into_iter()
-        .filter(|u| settings.third_party || !extract::is_third_party(u))
+    let mut page = html::page(&html, &page_url);
+    // Next.js sends part of the page as text inside its inline scripts.
+    let stream: String = page
+        .inline
+        .iter()
+        .map(|code| expression::next_stream(&js::read(code)))
         .collect();
-    if named.len() > MAX_FILES {
-        named.truncate(MAX_FILES);
-        crawl.capped = true;
+    page.inline.push(stream);
+    page.inline.retain(|code| !code.trim().is_empty());
+    page.scripts
+        .retain(|u| settings.third_party || !extract::is_third_party(u));
+    if page.scripts.is_empty() && page.inline.is_empty() {
+        // Every endpoint would be news once the real page comes back.
+        return Err("the page has no JavaScript; is it a login page or a bot check?".into());
     }
-    let mut seen: BTreeSet<Url> = named.iter().cloned().collect();
-    let mut level = named.clone();
-    for _ in 0..MAX_DEPTH {
-        if level.is_empty() {
-            break;
+
+    let mut crawl = Crawl::default();
+    let hosts: BTreeSet<String> = std::iter::once(&page_url)
+        .chain(&page.scripts)
+        .filter_map(|u| u.host_str().map(str::to_string))
+        .collect();
+    let base = page.base.as_ref().unwrap_or(&page_url);
+    let named: BTreeSet<Url> = page.scripts.iter().cloned().collect();
+    let mut seen = BTreeSet::new();
+    // Guessed names count too: each is a request.
+    let mut asked = 0;
+    let mut level = page.scripts;
+    for code in &page.inline {
+        crawl.add(extract::endpoints(code), page_url.as_str());
+        level.extend(extract::chunks(code, base, &hosts));
+    }
+    loop {
+        level.retain(|url| seen.insert(url.clone()));
+        let room = settings.max_scripts.saturating_sub(asked);
+        if level.len() > room {
+            crawl.capped = Some(settings.max_scripts);
+            level.truncate(room);
         }
+        if level.is_empty() {
+            return Ok(crawl);
+        }
+        asked += level.len();
         let mut next = Vec::new();
-        for read in read_all(web, &level, target, settings) {
-            match read.result {
-                Ok(js) => {
+        for (url, result) in level
+            .iter()
+            .zip(read_all(web, &level, target, settings, &hosts))
+        {
+            match result {
+                Ok(script) => {
                     crawl.scripts += 1;
-                    for endpoint in extract::endpoints(&js) {
-                        crawl
-                            .found
-                            .entry(endpoint)
-                            .or_insert_with(|| read.url.to_string());
-                    }
-                    for chunk in extract::chunks(&js, &read.url) {
-                        if seen.len() >= MAX_FILES {
-                            crawl.capped = true;
-                            break;
-                        }
-                        if seen.insert(chunk.clone()) {
-                            next.push(chunk);
-                        }
-                    }
+                    crawl.add(script.endpoints, url.as_str());
+                    next.extend(script.chunks);
                 }
-                // Chunk names are guesses; only the page's own scripts count.
-                Err(why) if named.contains(&read.url) => {
+                // Chunk names are guesses, unless the page itself names them.
+                Err(Missed::NoSuchScript(_)) if !named.contains(url) => {}
+                Err(Missed::NoSuchScript(why) | Missed::Failed(why)) => {
                     crawl
                         .missed
-                        .push(format!("{}: {why}", short(read.url.as_str(), target)));
+                        .push(format!("{}: {why}", short(url.as_str(), target)));
                 }
-                Err(_) => {}
             }
         }
         level = next;
     }
-    Ok(crawl)
 }
 
 #[cfg(test)]
@@ -273,7 +364,7 @@ mod tests {
         );
         let settings = Settings {
             headers: vec![("X-Bug-Bounty".into(), "me".into())],
-            third_party: false,
+            ..Settings::default()
         };
         let crawl = crawl(&web, &target(), &settings).unwrap();
         let found: Vec<&str> = crawl.found.keys().map(String::as_str).collect();
@@ -287,7 +378,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            crawl.found["/api/admin/stats"],
+            crawl.found["/api/admin/stats"].file,
             "https://app.example.com/static/js/admin.2.js"
         );
         assert_eq!(crawl.scripts, 3);
@@ -316,6 +407,79 @@ mod tests {
         let crawl = crawl(&web, &target(), &Settings::default()).unwrap();
         assert_eq!(crawl.missed, ["/main.js: HTTP 404"]);
         assert!(!crawl.complete());
+    }
+
+    #[test]
+    fn a_chunk_that_fails_is_missed_and_one_that_does_not_exist_is_not() {
+        let web = Fake::default();
+        let page = r#"<script src="/main.js"></script>"#;
+        web.answer("https://app.example.com/", 200, page);
+        web.answer(
+            "https://app.example.com/main.js",
+            200,
+            r#"import("./a-1.js");import("./b-2.js");import("./c-3.js")"#,
+        );
+        web.answer("https://app.example.com/a-1.js", 404, "");
+        web.answer("https://app.example.com/b-2.js", 429, "");
+        web.answer("https://app.example.com/c-3.js", 200, r#"x("/api/c")"#);
+        let crawl = crawl(&web, &target(), &Settings::default()).unwrap();
+        assert_eq!(crawl.missed, ["/b-2.js: HTTP 429"]);
+        assert_eq!(
+            crawl.problem().as_deref(),
+            Some("could not read /b-2.js: HTTP 429")
+        );
+        assert!(crawl.found.contains_key("/api/c"));
+    }
+
+    #[test]
+    fn inline_scripts_load_chunks_too() {
+        let web = Fake::default();
+        web.answer(
+            "https://app.example.com/",
+            200,
+            r#"<script type="module">import("/app/start-1.js")</script>
+               <script>self.__next_f.push([1,"3:I[\"static/chu"])</script>
+               <script>self.__next_f.push([1,"nks/page-2.js\"]"])</script>"#,
+        );
+        web.answer(
+            "https://app.example.com/app/start-1.js",
+            200,
+            r#"x("/api/start")"#,
+        );
+        web.answer(
+            "https://app.example.com/static/chunks/page-2.js",
+            200,
+            r#"x("/api/page")"#,
+        );
+        let crawl = crawl(&web, &target(), &Settings::default()).unwrap();
+        let found: Vec<&str> = crawl.found.keys().map(String::as_str).collect();
+        assert_eq!(found, ["/api/page", "/api/start"]);
+    }
+
+    #[test]
+    fn more_scripts_than_the_limit_is_an_incomplete_look() {
+        let web = Fake::default();
+        web.answer(
+            "https://app.example.com/",
+            200,
+            r#"<script src="/1.js"></script><script src="/2.js"></script>"#,
+        );
+        web.answer("https://app.example.com/1.js", 200, "");
+        let settings = Settings {
+            max_scripts: 1,
+            ..Settings::default()
+        };
+        let crawl = crawl(&web, &target(), &settings).unwrap();
+        assert_eq!((crawl.scripts, crawl.complete()), (1, false));
+        assert!(crawl.problem().unwrap().contains("--max-scripts"));
+    }
+
+    #[test]
+    fn a_page_without_scripts_is_an_error() {
+        let web = Fake::default();
+        web.answer("https://app.example.com/", 200, "<h1>Are you a robot?</h1>");
+        let err = crawl(&web, &target(), &Settings::default()).unwrap_err();
+        assert!(err.contains("no JavaScript"), "{err}");
     }
 
     #[test]
@@ -366,10 +530,10 @@ mod tests {
     fn headers_are_not_carried_to_another_host_or_scheme() {
         let web = Fake::default();
         web.redirect("https://app.example.com/", "http://app.example.com/x");
-        web.answer("http://app.example.com/x", 200, "");
+        web.answer("http://app.example.com/x", 200, "<script>1</script>");
         let settings = Settings {
             headers: vec![("Cookie".into(), "session=1".into())],
-            third_party: false,
+            ..Settings::default()
         };
         crawl(&web, &target(), &settings).unwrap();
         let headers = web.headers.lock().unwrap();

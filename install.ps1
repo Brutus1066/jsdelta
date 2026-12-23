@@ -20,6 +20,8 @@ $ProgressPreference = 'SilentlyContinue'
     $response = $request.GetResponse()
     try { $tag = ([string]$response.Headers['Location']).Split('/')[-1] } finally { $response.Close() }
     if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw 'Could not find the newest release.' }
+    # There is an x64 build only; Windows on ARM runs it too.
+    if (-not [Environment]::Is64BitOperatingSystem) { throw 'This installer needs 64-bit Windows.' }
     $file = "jsdelta-$tag-windows-x64.zip"
     $base = "https://github.com/$repo/releases/download/$tag"
 
@@ -41,6 +43,7 @@ $ProgressPreference = 'SilentlyContinue'
 
         Expand-Archive $zip -DestinationPath $temp
         $exe = Get-ChildItem $temp -Recurse -Filter jsdelta.exe | Select-Object -First 1
+        if (-not $exe) { throw "jsdelta.exe is not in $file" }
         New-Item -ItemType Directory -Force $dir | Out-Null
         Copy-Item $exe.FullName (Join-Path $dir 'jsdelta.exe') -Force
     }
@@ -68,5 +71,5 @@ $ProgressPreference = 'SilentlyContinue'
     if (($env:Path -split ';') -notcontains $dir) { $env:Path += ";$dir" }
 
     Write-Host "Installed $(& (Join-Path $dir 'jsdelta.exe') --version) in $dir"
-    Write-Host 'Try: jsdelta add https://app.example.com   (other terminals pick up PATH when reopened)'
+    Write-Host 'Try: jsdelta demo   (other terminals pick up PATH when reopened)'
 }

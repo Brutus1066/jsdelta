@@ -224,3 +224,94 @@ fn errors_are_exit_2() {
     assert_eq!(jsdelta(&db, &["scan", "http://127.0.0.1:9/"]).0, 2);
     assert_eq!(jsdelta(&db, &["seen", "--since", "soon"]).0, 2);
 }
+
+#[test]
+fn what_is_gone_is_shown_and_does_not_count_as_news() {
+    let server = Server::start();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("j.db");
+    let page = server.url("/");
+    server.set("/", 200, PAGE);
+    server.set("/main.1.js", 200, r#"a.put("/api/a");b("/api/b")"#);
+    // From a list, with a comment and an empty line.
+    let list = dir.path().join("pages.txt");
+    std::fs::write(&list, format!("# mine\n\n{page}\n")).unwrap();
+    let list = list.to_str().unwrap();
+    assert_eq!(jsdelta(&db, &["add", "--from", list]).0, 0);
+    let (code, out, _) = jsdelta(&db, &["add", &page]);
+    assert_eq!(code, 0);
+    assert!(out.contains("is already watched"), "{out}");
+
+    server.set("/main.1.js", 200, r#"a.put("/api/a")"#);
+    let (code, out, _) = jsdelta(&db, &["run", &page]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("nothing new, 1 gone"), "{out}");
+    assert!(out.contains("- /api/b"), "{out}");
+    let (_, out, _) = jsdelta(&db, &["show", &page, "--gone", "--json"]);
+    let gone: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(gone.as_array().unwrap().len(), 1);
+    assert_eq!(gone[0]["endpoint"], "/api/b");
+    let (_, out, _) = jsdelta(&db, &["show", &page]);
+    assert!(out.contains("/api/a  PUT  first seen"), "{out}");
+
+    let (code, _, err) = jsdelta(&db, &["run", "https://other.example/"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("is not watched"), "{err}");
+    // Without a command: what is watched, and what to do next.
+    let (code, out, _) = jsdelta(&db, &[]);
+    assert_eq!(code, 0);
+    assert!(out.contains(&page) && out.contains("jsdelta run"), "{out}");
+}
+
+#[test]
+fn two_builds_are_compared_without_a_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("j.db");
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    for (name, js) in [
+        ("old", r#"x("/api/a");x("/api/b")"#),
+        ("new", r#"x("/api/a");x.post("/api/admin")"#),
+    ] {
+        std::fs::create_dir(at(name)).unwrap();
+        std::fs::write(dir.path().join(name).join("main.js"), js).unwrap();
+    }
+    let (code, out, _) = jsdelta(&db, &["diff", &at("old"), &at("new")]);
+    assert_eq!(code, 3, "{out}");
+    assert!(out.contains("+ /api/admin  POST  in main.js"), "{out}");
+    assert!(out.contains("- /api/b"), "{out}");
+
+    // Against what a scan wrote before.
+    let (code, saved, _) = jsdelta(&db, &["scan", &at("old"), "--json"]);
+    assert_eq!(code, 0);
+    std::fs::write(at("before.json"), saved).unwrap();
+    let (code, out, _) = jsdelta(&db, &["diff", &at("before.json"), &at("old")]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out, _) = jsdelta(&db, &["diff", &at("before.json"), &at("new"), "--json"]);
+    assert_eq!(code, 3);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["new"][0]["methods"][0], "POST");
+    assert_eq!(report["gone"][0]["endpoint"], "/api/b");
+
+    let (code, out, _) = jsdelta(&db, &["scan", &at("new"), "--plain"]);
+    assert_eq!((code, out.as_str()), (0, "/api/a\n/api/admin\n"));
+    let (code, _, err) = jsdelta(&db, &["scan", "./not-there"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("no such file"), "{err}");
+    assert!(!db.exists(), "nothing of this is kept");
+}
+
+#[test]
+fn a_page_without_scripts_is_not_a_first_look() {
+    let server = Server::start();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("j.db");
+    let page = server.url("/");
+    server.set("/", 200, "<h1>Checking your browser</h1>");
+    let (code, out, _) = jsdelta(&db, &["add", &page]);
+    assert_eq!(code, 2, "{out}");
+    server.set("/", 200, PAGE);
+    server.set("/main.1.js", 200, r#"x("/api/a")"#);
+    let (code, out, _) = jsdelta(&db, &["run"]);
+    assert_eq!(code, 0, "not news: {out}");
+    assert!(out.contains("first look: 1 endpoint"), "{out}");
+}

@@ -1,13 +1,13 @@
 use clap::{Args, Parser, Subcommand};
-use jsdelta::check::{self, Outcome, State};
-use jsdelta::crawl::{self, Settings};
+use jsdelta::check::{self, Look, Outcome, State};
+use jsdelta::crawl::{self, Crawl, Settings};
 use jsdelta::http::{self, Https};
 use jsdelta::notify::{self, Delivery, Kind};
-use jsdelta::report;
-use jsdelta::store::{Store, TargetRow};
+use jsdelta::store::{Given, Store, TargetRow};
+use jsdelta::{demo, local, report};
 use kindware_core::{alert, exit};
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 use url::Url;
@@ -18,13 +18,14 @@ use url::Url;
 #[command(
     version,
     after_help = "Examples:
+  jsdelta demo
   jsdelta scan https://app.example.com
   jsdelta add https://app.example.com
   jsdelta add https://app.example.com --header \"X-Bug-Bounty: yourname\"
   jsdelta notify add discord -        (then paste the address)
   jsdelta run
   jsdelta watch --every 6h
-  jsdelta seen --since 7d
+  jsdelta diff old-build new-build
 
 Exit codes: 0 nothing new, 3 new endpoints, 2 a page or script could not be
 read or an alert was not delivered."
@@ -34,15 +35,19 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     db: Option<PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// Watch pages; takes a first look now, so that only later endpoints are news
     Add {
-        #[arg(required = true, value_parser = target)]
+        #[arg(required_unless_present = "from", value_parser = target)]
         pages: Vec<Url>,
+        /// Also the pages in this file, one on each line; - reads them from
+        /// standard input
+        #[arg(long, value_name = "FILE")]
+        from: Option<PathBuf>,
         #[command(flatten)]
         options: Options,
     },
@@ -56,10 +61,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Look at every watched page once, show what is new and send alerts
+    /// Look at every watched page once, show what changed and send alerts
     Run {
-        #[arg(long)]
-        third_party: bool,
+        /// Only these watched pages
+        #[arg(value_parser = target)]
+        pages: Vec<Url>,
         #[arg(long)]
         json: bool,
     },
@@ -68,14 +74,11 @@ enum Command {
         /// Time between runs, such as 6h or 1d; at least 1h
         #[arg(long, default_value = "6h", value_parser = every)]
         every: Duration,
-        /// Also read analytics, ads and chat widget scripts
-        #[arg(long)]
-        third_party: bool,
     },
     /// Where alerts for new endpoints are sent
     #[command(subcommand)]
     Notify(Notify),
-    /// Endpoints found since a time, newest first
+    /// New endpoints since a time, newest first
     Seen {
         /// Only this page
         #[arg(value_parser = target)]
@@ -86,18 +89,45 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Every endpoint a page's scripts mention now, without watching it
-    Scan {
+    /// Everything known about a watched page, without asking it
+    Show {
         #[arg(value_parser = target)]
         page: Url,
+        /// Only endpoints that are no longer in its scripts
+        #[arg(long)]
+        gone: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Every endpoint a page's scripts mention now, without watching it
+    Scan {
+        /// A page, or a folder or script on this computer
+        #[arg(value_name = "PAGE|PATH", value_parser = source)]
+        from: Source,
         #[command(flatten)]
         options: Options,
         /// Show the script each endpoint was read from
         #[arg(long)]
         files: bool,
+        /// Only the endpoints, one on each line, for other programs
+        #[arg(long, conflicts_with_all = ["files", "json"])]
+        plain: bool,
+        #[arg(long, conflicts_with = "files")]
+        json: bool,
+    },
+    /// Compare two builds: folders, scripts, pages, or files of scan --json
+    Diff {
+        #[arg(value_parser = source)]
+        before: Source,
+        #[arg(value_parser = source)]
+        after: Source,
+        #[command(flatten)]
+        options: Options,
         #[arg(long)]
         json: bool,
     },
+    /// A made-up site before and after a deploy; needs no network
+    Demo,
 }
 
 #[derive(Args, Clone)]
@@ -109,6 +139,34 @@ struct Options {
     /// Also read analytics, ads and chat widget scripts
     #[arg(long)]
     third_party: bool,
+    /// Scripts asked for on one page at most [default: 1000]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=100_000))]
+    max_scripts: Option<u32>,
+}
+
+impl Options {
+    fn settings(&self) -> Settings {
+        Settings {
+            headers: self.headers.clone(),
+            third_party: self.third_party,
+            max_scripts: self.max_scripts.map_or(crawl::MAX_SCRIPTS, |n| n as usize),
+        }
+    }
+
+    fn given(&self) -> Given {
+        Given {
+            headers: (!self.headers.is_empty()).then(|| self.headers.clone()),
+            third_party: self.third_party,
+            max_scripts: self.max_scripts.map(|n| n as usize),
+        }
+    }
+}
+
+/// Where scripts are read from.
+#[derive(Clone, Debug)]
+enum Source {
+    Page(Url),
+    Files(PathBuf),
 }
 
 #[derive(Subcommand)]
@@ -165,6 +223,19 @@ fn target(text: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// A path on this computer if there is one, else a page.
+fn source(text: &str) -> Result<Source, String> {
+    let path = Path::new(text);
+    if !text.contains("://") && path.exists() {
+        return Ok(Source::Files(path.to_path_buf()));
+    }
+    // A mistyped path would otherwise be asked for as a host name.
+    if text.contains('\\') || text.starts_with(['.', '/', '~']) {
+        return Err("there is no such file or folder".into());
+    }
+    target(text).map(Source::Page)
+}
+
 fn header(text: &str) -> Result<(String, String), String> {
     let (name, value) = text
         .split_once(':')
@@ -201,9 +272,9 @@ fn main() -> ExitCode {
 fn judged(text: String, outcomes: &[Outcome], sent: &[Delivery]) -> (String, ExitCode) {
     let unchecked = outcomes
         .iter()
-        .any(|o| o.state != State::Checked || o.waiting)
+        .any(|o| o.state != State::Checked || o.look == Look::Waiting)
         || sent.iter().any(|d| d.problem.is_some());
-    let changed = outcomes.iter().any(|o| !o.new.is_empty());
+    let changed = outcomes.iter().any(Outcome::has_news);
     (text, exit::summary(false, unchecked, changed))
 }
 
@@ -219,32 +290,28 @@ fn run(cli: Cli) -> Result<(String, ExitCode), String> {
         };
         Store::open(&path)
     };
-    match cli.command {
-        Command::Add { pages, options } => {
-            let mut store = open()?;
-            let _lock = store.lock()?;
-            let mut out = String::new();
-            for page in &pages {
-                if !store.add_target(page.as_str(), &options.headers, &now())? {
-                    out.push_str(&format!("{page} is already watched.\n"));
-                }
+    let Some(command) = cli.command else {
+        let rows = open()?.targets()?;
+        let more = if rows.is_empty() {
+            "See how it works: jsdelta demo\nLook once:        jsdelta scan https://app.example.com\n"
+        } else {
+            "Look for news:    jsdelta run\n"
+        };
+        return done(format!(
+            "{}\n{more}All commands:     jsdelta --help\n",
+            report::targets_text(&rows)
+        ));
+    };
+    match command {
+        Command::Add {
+            mut pages,
+            from,
+            options,
+        } => {
+            if let Some(from) = from {
+                pages.extend(page_list(&from)?);
             }
-            let wanted: Vec<String> = pages.iter().map(Url::to_string).collect();
-            let rows: Vec<TargetRow> = store
-                .targets()?
-                .into_iter()
-                .filter(|r| wanted.contains(&r.url) && r.baseline.is_none())
-                .collect();
-            if !rows.is_empty() {
-                progress(&format!(
-                    "Taking a first look at {}...",
-                    plural(rows.len(), "page")
-                ));
-                let outcomes = look(&mut store, &rows, options.third_party)?;
-                out.push_str(&report::run_text(&outcomes));
-                return Ok(judged(out, &outcomes, &[]));
-            }
-            done(out)
+            add(&mut open()?, &pages, &options)
         }
         Command::Remove { pages } => {
             let store = open()?;
@@ -268,10 +335,10 @@ fn run(cli: Cli) -> Result<(String, ExitCode), String> {
                 report::targets_text(&rows)
             })
         }
-        Command::Run { third_party, json } => run_once(&mut open()?, third_party, json),
-        Command::Watch { every, third_party } => loop {
+        Command::Run { pages, json } => run_once(&mut open()?, &pages, json),
+        Command::Watch { every } => loop {
             // Opened each round, so other commands work in between.
-            let round = open().and_then(|mut store| run_once(&mut store, third_party, false));
+            let round = open().and_then(|mut store| run_once(&mut store, &[], false));
             let mut out = anstream::stdout().lock();
             let _ = match round {
                 Ok((text, _)) => write!(out, "--- {}\n{text}", now()),
@@ -284,28 +351,149 @@ fn run(cli: Cli) -> Result<(String, ExitCode), String> {
         Command::Notify(command) => notify_command(&open()?, command),
         Command::Seen { page, since, json } => {
             let since = since_time(&since)?;
-            let page = page.map(|p| p.to_string());
-            let rows = open()?.seen(page.as_deref(), &since)?;
+            let store = open()?;
+            if let Some(page) = &page {
+                watched(&store, std::slice::from_ref(page))?;
+            }
+            let rows = store.seen(page.as_ref().map(Url::as_str), &since)?;
             done(if json {
-                report::seen_json(&rows)
+                report::rows_as_json(&rows)
             } else {
                 report::seen_text(&rows)
             })
         }
+        Command::Show { page, gone, json } => {
+            let store = open()?;
+            watched(&store, std::slice::from_ref(&page))?;
+            let mut rows = store.endpoints(page.as_str())?;
+            rows.retain(|r| !gone || r.gone.is_some());
+            done(if json {
+                report::rows_as_json(&rows)
+            } else {
+                report::show_text(&rows)
+            })
+        }
         Command::Scan {
-            page,
+            from,
             options,
             files,
+            plain,
             json,
-        } => scan(&page, &options, files, json),
+        } => {
+            let crawl = read(&from, &options)?;
+            let target = match &from {
+                Source::Page(page) => page.as_str(),
+                Source::Files(_) => "",
+            };
+            let text = if json {
+                report::scan_json(&crawl)
+            } else if plain {
+                report::scan_plain(&crawl)
+            } else {
+                report::scan_text(&crawl, target, files)
+            };
+            progress(&format!(
+                "{} in {}",
+                plural(crawl.found.len(), "endpoint"),
+                plural(crawl.scripts, "script")
+            ));
+            Ok((text, exit::summary(false, !crawl.complete(), false)))
+        }
+        Command::Diff {
+            before,
+            after,
+            options,
+            json,
+        } => {
+            let before = read(&before, &options)?;
+            let after = read(&after, &options)?;
+            let new = local::added(&before, &after);
+            let gone = local::added(&after, &before);
+            let text = if json {
+                report::diff_json(&new, &gone)
+            } else {
+                report::diff_text(&new, &gone)
+            };
+            let complete = before.complete() && after.complete();
+            Ok((text, exit::summary(false, !complete, !new.is_empty())))
+        }
+        Command::Demo => {
+            let looks = demo::looks(&now())?;
+            done(format!(
+                "A made-up site. Nothing is sent anywhere, and your own file is not touched.\n\n\
+                 $ jsdelta add https://app.example.com\n{}\n\
+                 The next day every file has a new name.\n\n\
+                 $ jsdelta run\n{}",
+                report::run_text(&looks[..1]),
+                report::run_text(&looks[1..])
+            ))
+        }
     }
 }
 
-fn settings(headers: &[(String, String)], third_party: bool) -> Settings {
-    Settings {
-        headers: headers.to_vec(),
-        third_party,
+/// The pages listed in a file. Empty lines and those starting with `#` are
+/// left out.
+fn page_list(from: &Path) -> Result<Vec<Url>, String> {
+    let text = if from == Path::new("-") {
+        std::io::read_to_string(std::io::stdin())
+    } else {
+        std::fs::read_to_string(from)
+    };
+    let text = text.map_err(|e| format!("could not read {}: {e}", from.display()))?;
+    let mut pages = Vec::new();
+    for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = line.trim();
+        if !line.is_empty() && !line.starts_with('#') {
+            let page = target(line).map_err(|e| format!("line {}: {e}", index + 1))?;
+            pages.push(page);
+        }
     }
+    if pages.is_empty() {
+        return Err(format!("{} lists no pages", from.display()));
+    }
+    Ok(pages)
+}
+
+fn add(store: &mut Store, pages: &[Url], options: &Options) -> Result<(String, ExitCode), String> {
+    let _lock = store.lock()?;
+    let given = options.given();
+    let changes = given.headers.is_some() || given.third_party || given.max_scripts.is_some();
+    let mut out = String::new();
+    for page in pages {
+        if !store.add_target(page.as_str(), &given, &now())? {
+            let what = if changes {
+                "was already watched; its settings are changed"
+            } else {
+                "is already watched"
+            };
+            out.push_str(&format!("{page} {what}.\n"));
+        }
+    }
+    let mut rows = store.targets()?;
+    rows.retain(|r| r.baseline.is_none() && pages.iter().any(|p| p.as_str() == r.url));
+    if rows.is_empty() {
+        return done(out);
+    }
+    progress(&format!(
+        "Taking a first look at {}...",
+        plural(rows.len(), "page")
+    ));
+    let outcomes = look(store, &rows)?;
+    out.push_str(&report::run_text(&outcomes));
+    Ok(judged(out, &outcomes, &[]))
+}
+
+/// The rows of these pages, or of all when none is named.
+fn watched(store: &Store, pages: &[Url]) -> Result<Vec<TargetRow>, String> {
+    let mut rows = store.targets()?;
+    if let Some(page) = pages
+        .iter()
+        .find(|p| !rows.iter().any(|r| r.url == p.as_str()))
+    {
+        return Err(format!("{page} is not watched; jsdelta list shows what is"));
+    }
+    rows.retain(|r| pages.is_empty() || pages.iter().any(|p| p.as_str() == r.url));
+    Ok(rows)
 }
 
 /// A client for one watched page: it may reach a private network only when
@@ -314,27 +502,23 @@ fn client(page: &Url) -> Https {
     Https::for_pages(Duration::from_secs(60), http::is_private_target(page))
 }
 
-fn look(store: &mut Store, rows: &[TargetRow], third_party: bool) -> Result<Vec<Outcome>, String> {
+fn look(store: &mut Store, rows: &[TargetRow]) -> Result<Vec<Outcome>, String> {
     let mut outcomes = Vec::new();
     for row in rows {
         let url = Url::parse(&row.url).map_err(|e| e.to_string())?;
-        let result = crawl::crawl(&client(&url), &url, &settings(&row.headers, third_party));
+        let result = crawl::crawl(&client(&url), &url, &row.settings);
         outcomes.push(check::apply(store, row, result, &now())?);
     }
     Ok(outcomes)
 }
 
-fn run_once(
-    store: &mut Store,
-    third_party: bool,
-    json: bool,
-) -> Result<(String, ExitCode), String> {
+fn run_once(store: &mut Store, pages: &[Url], json: bool) -> Result<(String, ExitCode), String> {
     let _lock = store.lock()?;
-    let rows = store.targets()?;
+    let rows = watched(store, pages)?;
     if !rows.is_empty() {
         progress(&format!("Looking at {}...", plural(rows.len(), "page")));
     }
-    let outcomes = look(store, &rows, third_party)?;
+    let outcomes = look(store, &rows)?;
     let web = Https::for_alerts(Duration::from_secs(30));
     let sent = notify::send_pending(store, &web)?;
     let text = if json {
@@ -345,58 +529,20 @@ fn run_once(
     Ok(judged(text, &outcomes, &sent))
 }
 
-fn scan(
-    page: &Url,
-    options: &Options,
-    files: bool,
-    json: bool,
-) -> Result<(String, ExitCode), String> {
-    progress(&format!("Reading {page} and its scripts..."));
-    let settings = settings(&options.headers, options.third_party);
-    let crawl = crawl::crawl(&client(page), page, &settings)?;
-    // Said even when the output goes to a file: the list is not complete.
-    for missed in &crawl.missed {
-        note(&format!("could not read {missed}"));
-    }
-    let code = if crawl.complete() {
-        ExitCode::SUCCESS
-    } else {
-        exit::could_not_run()
+/// Reads a page or files once. What is missing is said even when the output
+/// goes to a file: the list is not complete.
+fn read(from: &Source, options: &Options) -> Result<Crawl, String> {
+    let crawl = match from {
+        Source::Page(page) => {
+            progress(&format!("Reading {page} and its scripts..."));
+            crawl::crawl(&client(page), page, &options.settings())?
+        }
+        Source::Files(path) => local::read(path)?,
     };
-    if json {
-        let list: Vec<serde_json::Value> = crawl
-            .found
-            .iter()
-            .map(|(endpoint, file)| {
-                serde_json::json!({
-                    "endpoint": endpoint,
-                    "file": file,
-                    "interesting": jsdelta::extract::is_interesting(endpoint),
-                })
-            })
-            .collect();
-        return Ok((format!("{:#}\n", serde_json::Value::Array(list)), code));
+    if let Some(problem) = crawl.problem() {
+        note(&problem);
     }
-    let mut out = String::new();
-    let mut rows: Vec<(&String, &String)> = crawl.found.iter().collect();
-    rows.sort_by_key(|(e, _)| (!jsdelta::extract::is_interesting(e), (*e).clone()));
-    let target = page.to_string();
-    for (endpoint, file) in rows {
-        let file = files.then_some((file.as_str(), target.as_str()));
-        report::endpoint_line(&mut out, endpoint, file);
-    }
-    progress(&format!(
-        "{} in {}",
-        plural(crawl.found.len(), "endpoint"),
-        plural(crawl.scripts, "script")
-    ));
-    if crawl.capped {
-        note(&format!(
-            "only the first {} scripts were read",
-            crawl::MAX_FILES
-        ));
-    }
-    Ok((out, code))
+    Ok(crawl)
 }
 
 fn notify_command(store: &Store, command: Notify) -> Result<(String, ExitCode), String> {

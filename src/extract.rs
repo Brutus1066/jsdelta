@@ -1,12 +1,15 @@
-//! Reading pages and scripts: which scripts a page loads, which further
-//! scripts a script loads, and the endpoints a script mentions.
+//! Reading scripts: the endpoints a script mentions, how they are called,
+//! and which further scripts it loads.
 //!
-//! This reads text, it never runs it. Minified code is full of strings, so
+//! This reads code, it never runs it. Minified code is full of strings, so
 //! every rule here leans towards leaving a string out: a missed endpoint
 //! comes back with the next deploy, a noisy one is sent to you every time.
 
+use crate::expression::{self, Text};
+use crate::html::join;
+use crate::js::{self, Code, Kind};
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use url::Url;
 
@@ -14,37 +17,29 @@ fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a valid pattern")
 }
 
-static SCRIPT_SRC: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?is)<script\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))"#));
-static LINK: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)<link\b[^>]*>"));
-static ATTRIBUTE: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?is)\b(rel|as|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#));
-static INLINE: LazyLock<Regex> = LazyLock::new(|| re(r"(?is)<script\b([^>]*)>(.*?)</script\s*>"));
-static BASE: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?is)<base\b[^>]*?\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')"#));
-/// String literals, in all three quotes. A template literal may span lines.
-/// Empty and one-letter strings are matched too, so that their quotes are
-/// used up and the next quote is read as the start of a string, not its end.
-static STRINGS: LazyLock<Regex> =
-    LazyLock::new(|| re(r#""((?:[^"\\\r\n]|\\.)*)"|'((?:[^'\\\r\n]|\\.)*)'|`((?:[^`\\]|\\.)*)`"#));
-static TEMPLATE_PART: LazyLock<Regex> = LazyLock::new(|| re(r"\$\{[^}]*\}"));
-/// `query GetUser(`, in a gql template or a persisted document.
-static GRAPHQL_TEXT: LazyLock<Regex> =
-    LazyLock::new(|| re(r"\b(query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]{2,80})\s*[({]"));
-/// The same, after Apollo or Relay compiled the document to objects.
+/// Raised whenever scripts are read in another way, so that a page's next
+/// look learns the difference instead of reporting it as news.
+pub const READER: i64 = 2;
+
+/// `query GetUser(` or `query GetUser {`, where a document or one of its
+/// operations starts. Prose such as "query string (" is not one.
+static GRAPHQL_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?:^|[\n}])\s*(query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]{2,80})\s*(?:\(\s*[${]|@|\{)",
+    )
+});
+/// The same, after Apollo compiled the document to objects.
 static GRAPHQL_AST: LazyLock<Regex> = LazyLock::new(|| {
     re(
         r#"operation:\s*"(query|mutation|subscription)",\s*name:\s*\{\s*kind:\s*"Name",\s*value:\s*"([A-Za-z_][A-Za-z0-9_]{2,80})""#,
     )
 });
-/// webpack's chunk file names: `"static/js/"+e+"."+{12:"ab12",...}[e]+".chunk.js"`.
-static WEBPACK_MAP: LazyLock<Regex> = LazyLock::new(|| {
+/// And after Relay did, which often leaves the text on the server.
+static GRAPHQL_RELAY: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r#""([\w./-]*)"\s*\+\s*(?:\(\s*\{[^{}]*\}\s*\[\s*\w+\s*\]\s*\|\|\s*\w+\s*\)|\w+)\s*\+\s*"\."\s*\+\s*\{([^{}]*)\}\s*\[\s*\w+\s*\]\s*\+\s*"([\w.-]*\.m?js)""#,
+        r#"name:\s*"([A-Za-z_][A-Za-z0-9_]{2,80})",\s*operationKind:\s*"(query|mutation|subscription)""#,
     )
 });
-static WEBPACK_ENTRY: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(\d+|"[\w-]+"|[A-Za-z_]\w*)\s*:\s*"([0-9a-fA-F]{4,40})""#));
 
 /// Scripts that belong to analytics, ads, chat widgets and the like. Their
 /// endpoints are someone else's.
@@ -211,6 +206,7 @@ const NOISE_HOSTS: &[&str] = &[
     "gravatar.com",
     "acme.com",
     "ibm.com",
+    "aka.ms",
     "invalid",
     "test",
     "local",
@@ -263,6 +259,7 @@ const ASSETS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "svg", "webp", "avif", "ico", "bmp", "css", "scss", "less",
     "woff", "woff2", "ttf", "otf", "eot", "map", "mp4", "webm", "mp3", "wav", "ogg", "js", "mjs",
     "cjs", "ts", "tsx", "jsx", "vue", "md", "pdf", "zip", "gz", "dtd", "xsd", "html", "htm",
+    "wasm", "bin", "jsonc",
 ];
 
 /// Words that make an endpoint worth reading first. A word of the endpoint
@@ -338,7 +335,7 @@ pub fn is_interesting(endpoint: &str) -> bool {
 /// the last label of its host, so that `https://kindware.dev` is not "dev"
 /// while `https://dev.example.com` is.
 fn judged_part(endpoint: &str) -> String {
-    if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+    if !endpoint.contains("://") {
         return endpoint.to_string();
     }
     let Ok(url) = Url::parse(endpoint) else {
@@ -380,159 +377,113 @@ fn words(endpoint: &str) -> Vec<String> {
     all
 }
 
-fn first(captures: &regex::Captures, groups: &[usize]) -> Option<String> {
-    groups
-        .iter()
-        .find_map(|&g| captures.get(g))
-        .map(|m| decode_entities(m.as_str().trim()))
+/// Endpoints, each with the HTTP methods it was seen called with.
+pub type Endpoints = BTreeMap<String, BTreeSet<String>>;
+
+/// The endpoints a script mentions.
+pub fn endpoints(js: &str) -> Endpoints {
+    let mut found = Endpoints::new();
+    read_endpoints(js, &mut found, true);
+    found
 }
 
-/// The character references an attribute may hold, decoded in one pass, so
-/// that `&amp;quot;` stays `&quot;` as the browser reads it.
-fn decode_entities(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let decoded = rest.find(';').filter(|&end| end <= 10).and_then(|end| {
-            let name = &rest[1..end];
-            let c = match name {
-                "amp" => Some('&'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                _ => {
-                    let number = name.strip_prefix('#')?;
-                    let code = match number.strip_prefix(['x', 'X']) {
-                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                        None => number.parse().ok()?,
-                    };
-                    char::from_u32(code).filter(|c| !c.is_control())
-                }
-            };
-            c.map(|c| (c, end))
-        });
-        match decoded {
-            Some((c, end)) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Resolves a reference to a web address, which must be http or https.
-fn join(base: &Url, reference: &str) -> Option<Url> {
-    let mut url = base.join(reference).ok()?;
-    url.set_fragment(None);
-    matches!(url.scheme(), "http" | "https").then_some(url)
-}
-
-/// What a page loads: its scripts, and its inline code.
-pub struct Page {
-    pub scripts: Vec<Url>,
-    pub inline: String,
-}
-
-pub fn page(html: &str, url: &Url) -> Page {
-    let base = BASE
-        .captures(html)
-        .and_then(|c| first(&c, &[1, 2]))
-        .and_then(|href| join(url, &href))
-        .unwrap_or_else(|| url.clone());
-    let mut scripts = Vec::new();
-    let mut add = |url: Option<Url>| {
-        if let Some(url) = url
-            && !scripts.contains(&url)
+fn read_endpoints(js: &str, found: &mut Endpoints, look_inside: bool) {
+    let code = js::read(js);
+    for Text { text, start, end } in expression::texts(&code) {
+        if (3..=2000).contains(&text.len())
+            && let Some(endpoint) = endpoint(&text)
         {
-            scripts.push(url);
+            let methods = expression::methods(&code, start, end);
+            found.entry(endpoint).or_default().extend(methods);
+        } else if look_inside && expression::is_parsed_as_json(&code, start) {
+            // Bundlers write large constants as `JSON.parse('...')`.
+            read_endpoints(&text, found, false);
         }
-    };
-    for captures in SCRIPT_SRC.captures_iter(html) {
-        add(first(&captures, &[1, 2, 3]).and_then(|s| join(&base, &s)));
-    }
-    // `<link rel="modulepreload">` and `<link rel="preload" as="script">`.
-    for tag in LINK.find_iter(html) {
-        let (mut rel, mut kind, mut href) = (String::new(), String::new(), None);
-        for a in ATTRIBUTE.captures_iter(tag.as_str()) {
-            let value = first(&a, &[2, 3, 4]).unwrap_or_default();
-            match a[1].to_ascii_lowercase().as_str() {
-                "rel" => rel = value.to_ascii_lowercase(),
-                "as" => kind = value.to_ascii_lowercase(),
-                _ => href = Some(value),
-            }
-        }
-        let preload = rel.split_whitespace().any(|r| r == "modulepreload")
-            || (rel.split_whitespace().any(|r| r == "preload") && kind == "script");
-        if preload {
-            add(href.and_then(|h| join(&base, &h)));
+        for captures in GRAPHQL_TEXT.captures_iter(&text) {
+            found
+                .entry(format!("graphql {} {}", &captures[1], &captures[2]))
+                .or_default();
         }
     }
-    let mut inline = String::new();
-    for captures in INLINE.captures_iter(html) {
-        let attributes = captures[1].to_ascii_lowercase();
-        // JSON data islands, such as Next.js's __NEXT_DATA__, hold paths too.
-        if !attributes.contains("src") {
-            inline.push_str(&captures[2]);
-            inline.push('\n');
-        }
+    for captures in GRAPHQL_AST.captures_iter(js) {
+        found
+            .entry(format!("graphql {} {}", &captures[1], &captures[2]))
+            .or_default();
     }
-    Page { scripts, inline }
+    for captures in GRAPHQL_RELAY.captures_iter(js) {
+        found
+            .entry(format!("graphql {} {}", &captures[2], &captures[1]))
+            .or_default();
+    }
 }
 
 /// Further scripts a script names: lazy-loaded chunks and build manifests.
-/// They are guesses, so the caller ignores the ones that fail.
-pub fn chunks(js: &str, script: &Url) -> Vec<Url> {
+/// They are guesses, so the caller ignores the ones that do not exist.
+///
+/// `hosts` are the hosts this page's own scripts come from. A script
+/// elsewhere is someone else's and is left out.
+pub fn chunks(js: &str, script: &Url, hosts: &BTreeSet<String>) -> BTreeSet<Url> {
+    let code = js::read(js);
+    let public = expression::public_path(&code).and_then(|p| join(script, &p));
     let mut found = BTreeSet::new();
-    for captures in STRINGS.captures_iter(js) {
-        let Some(text) = first(&captures, &[1, 2, 3]) else {
-            continue;
-        };
-        let text = text.replace("\\/", "/");
-        let file = text.rsplit('/').next().unwrap_or("");
-        let shaped = text.len() <= 300
-            && !file.starts_with('.')
-            && (text.ends_with(".js") || text.ends_with(".mjs"))
-            && !text.starts_with("//")
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "/._-~@:".contains(c));
-        if shaped && let Some(url) = chunk_url(script, &text) {
+    for index in 0..code.tokens.len() {
+        if code.kind(index) == Some(Kind::Text)
+            && names_a_file(&code, index)
+            && let Some(url) = chunk_url(script, &code.value(index))
+        {
             found.insert(url);
         }
     }
-    for captures in WEBPACK_MAP.captures_iter(js) {
-        let (prefix, map, suffix) = (&captures[1], &captures[2], &captures[3]);
-        for entry in WEBPACK_ENTRY.captures_iter(map) {
-            let id = entry[1].trim_matches('"');
-            if let Some(url) = chunk_url(script, &format!("{prefix}{id}.{}{suffix}", &entry[2])) {
-                found.insert(url);
-            }
-        }
+    for name in expression::webpack_chunks(&code) {
+        let url = match &public {
+            Some(public) => join(public, &name),
+            None => chunk_url(script, &name),
+        };
+        found.extend(url);
     }
-    // Only beside the script itself: chunks never live on another host.
+    let public = public.and_then(|p| p.host_str().map(str::to_string));
+    found.retain(|url| {
+        url != script
+            && url.host_str().is_some_and(|host| {
+                script.host_str() == Some(host)
+                    || public.as_deref() == Some(host)
+                    || hosts.contains(host)
+            })
+    });
     found
-        .into_iter()
-        .filter(|u| u.host_str() == script.host_str() && u != script)
-        .collect()
+}
+
+/// Whether a string is the name of a script that could be loaded.
+fn names_a_file(code: &Code, index: usize) -> bool {
+    // Most strings are something else, so the cheap test comes first.
+    let raw = code.raw(index);
+    if raw.len() > 300 || !raw.contains("js") {
+        return false;
+    }
+    let text = code.value(index);
+    let path = text.split('?').next().unwrap_or("");
+    let file = path.rsplit('/').next().unwrap_or("");
+    // `{"./af.js":42678,...}` numbers modules inside a bundle.
+    let module = code.is(index + 1, ":") && code.kind(index + 2) == Some(Kind::Number);
+    // "chart.js" is a library's name, "Settings-Aa1.js" and "2.9f3a.js" are files.
+    let stem = file.trim_end_matches(".mjs").trim_end_matches(".js");
+    let named = path.contains('/') || stem.contains(['.', '-', '_']);
+    !module
+        && named
+        && !stem.is_empty()
+        && !file.starts_with('.')
+        && (path.ends_with(".js") || path.ends_with(".mjs"))
+        && !text.starts_with("//")
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-~@:?=&%+".contains(c))
 }
 
 /// Where a chunk path leads. `static/js/2.chunk.js` named in
 /// `/app/static/js/main.js` means `/app/static/js/2.chunk.js`, the way
 /// webpack and Next.js mean it; `./x.js` is beside the script.
 fn chunk_url(script: &Url, path: &str) -> Option<Url> {
-    if path.starts_with("http://") || path.starts_with("https://") || path.starts_with('/') {
-        return join(script, path);
-    }
-    if path.starts_with("./") || path.starts_with("../") {
+    if path.starts_with("http://") || path.starts_with("https://") || path.starts_with(['/', '.']) {
         return join(script, path);
     }
     let first = path.split('/').next()?;
@@ -543,34 +494,23 @@ fn chunk_url(script: &Url, path: &str) -> Option<Url> {
     }
 }
 
-/// The endpoints a script mentions, in order.
-pub fn endpoints(js: &str) -> BTreeSet<String> {
-    let mut found = BTreeSet::new();
-    for captures in STRINGS.captures_iter(js) {
-        if let Some(text) = first(&captures, &[1, 2, 3])
-            && (3..=2000).contains(&text.len())
-            && let Some(endpoint) = endpoint(&text)
-        {
-            found.insert(endpoint);
-        }
-    }
-    for pattern in [&*GRAPHQL_TEXT, &*GRAPHQL_AST] {
-        for captures in pattern.captures_iter(js) {
-            found.insert(format!("graphql {} {}", &captures[1], &captures[2]));
-        }
-    }
-    found
-}
-
-/// One string as an endpoint, if it looks like one.
+/// One string as an endpoint, if it looks like one. Parts filled in at run
+/// time are written `{}`.
 pub fn endpoint(text: &str) -> Option<String> {
-    let text = text
-        .replace("\\/", "/")
-        .replace("\\u002F", "/")
-        .replace("\\u002f", "/");
-    let text = TEMPLATE_PART.replace_all(&text, "{}");
-    let text = text.replace("{}{}", "{}");
-    let text = text.trim().trim_end_matches(['?', '&']);
+    let mut text = text.trim().to_string();
+    while text.contains("{}{}") {
+        text = text.replace("{}{}", "{}");
+    }
+    let mut text = text.as_str();
+    // `${base}/users` is `/users` on a host only known at run time.
+    text = text.strip_prefix("{}").unwrap_or(text);
+    text = text.trim_end_matches(['?', '&']);
+    // `/users${query}`: what is glued to a word is a query or nothing.
+    if let Some(rest) = text.strip_suffix("{}")
+        && rest.ends_with(|c: char| c.is_ascii_alphanumeric())
+    {
+        text = rest;
+    }
     if text.len() > 300 {
         return None;
     }
@@ -579,7 +519,10 @@ pub fn endpoint(text: &str) -> Option<String> {
     if braces.contains(['{', '}', '(', ')', '$', '<', '>', '"', '\'', '`', '\\']) {
         return None;
     }
-    if text.starts_with("http://") || text.starts_with("https://") {
+    if ["http://", "https://", "ws://", "wss://"]
+        .iter()
+        .any(|scheme| text.starts_with(scheme))
+    {
         return absolute(text);
     }
     let lower = text.to_ascii_lowercase();
@@ -684,23 +627,41 @@ mod tests {
         Url::parse(text).unwrap()
     }
 
+    /// Endpoints, each after the methods it is called with.
     fn found(js: &str) -> Vec<String> {
-        endpoints(js).into_iter().collect()
+        endpoints(js)
+            .into_iter()
+            .map(|(endpoint, methods)| {
+                let mut words: Vec<String> = methods.into_iter().collect();
+                words.push(endpoint);
+                words.join(" ")
+            })
+            .collect()
+    }
+
+    fn chunk_names(js: &str, script: &str, hosts: &[&str]) -> Vec<String> {
+        let hosts = hosts.iter().map(|h| h.to_string()).collect();
+        chunks(js, &url(script), &hosts)
+            .into_iter()
+            .map(String::from)
+            .collect()
     }
 
     #[test]
     fn paths_and_api_urls_are_found() {
         let js = r#"fetch("/api/v2/users/"+id);a.get(`/api/orders/${o.id}/refund`);
             const u='https://api.example.net/v1/charge?mode=live';x="v1/accounts/me";
-            y="\/internal\/flags";"#;
+            y="\/internal\/flags";z=`${base}/teams/${t}`;s="wss://api.example.net/live";"#;
         assert_eq!(
             found(js),
             [
-                "/api/orders/{}/refund",
-                "/api/v2/users/",
+                "GET /api/orders/{}/refund",
+                "/api/v2/users/{}",
                 "/internal/flags",
+                "/teams/{}",
                 "/v1/accounts/me",
                 "https://api.example.net/v1/charge?mode=live",
+                "wss://api.example.net/live",
             ]
         );
     }
@@ -713,18 +674,41 @@ mod tests {
             l="application/json";m="/node_modules/x";n="Hello world";o="../x/y";
             p="/g,";q="/,alias:";r="/ROOT/node_modules/.pnpm/next";s="https://docs.example.net/x";
             t="https://www.example.net/pricing/";u="https://app.example.net${ue(e,";v="https://{}--{}.{}";
-            w="https://x.com/someone";"#;
+            w="https://x.com/someone";x="/"+a+"/"+b;y=`${a}/${b}`;/* "/api/comment" */z=/"\/api\/regex"/;"#;
         assert_eq!(found(js), Vec::<String>::new());
+    }
+
+    #[test]
+    fn one_quote_out_of_place_hides_nothing() {
+        let js =
+            "/*! don't */a.replace(/[\"'`]/g,'');fetch(\"/api/after\");// it's\nb('/api/last')";
+        assert_eq!(found(js), ["/api/after", "/api/last"]);
     }
 
     #[test]
     fn graphql_operations_are_found_in_text_and_compiled_documents() {
         let js = r#"const Q=gql`mutation DeleteUser($id: ID!) { deleteUser(id: $id) }`;
-            const D={kind:"Document",definitions:[{kind:"OperationDefinition",operation:"query",name:{kind:"Name",value:"AdminStats"}}]};"#;
+            const D={kind:"Document",definitions:[{kind:"OperationDefinition",operation:"query",name:{kind:"Name",value:"AdminStats"}}]};
+            const R={params:{id:"9f",metadata:{},name:"TeamQuery",operationKind:"query",text:null}};
+            const F="fragment A on B {\n id\n}\nquery Second {\n x }";e="Bad query string (see log)";
+            G=`query Filled(${a.join()}) { ${b} }`;"#;
         assert_eq!(
             found(js),
-            ["graphql mutation DeleteUser", "graphql query AdminStats"]
+            [
+                "graphql mutation DeleteUser",
+                "graphql query AdminStats",
+                "graphql query Filled",
+                "graphql query Second",
+                "graphql query TeamQuery",
+            ]
         );
+    }
+
+    #[test]
+    fn json_in_a_string_is_read() {
+        let js =
+            r#"e.exports=JSON.parse('{"api":"/api/from/json","n":"it\\"s"}');x='{"y":"/api/no"}'"#;
+        assert_eq!(found(js), ["/api/from/json"]);
     }
 
     #[test]
@@ -738,58 +722,50 @@ mod tests {
             Some("https://api.example.net")
         );
         assert_eq!(endpoint("/api/avatar/?").as_deref(), Some("/api/avatar/"));
+        assert_eq!(endpoint("/api/users{}").as_deref(), Some("/api/users"));
         assert_eq!(
-            endpoint("https://api.example.net/saml/${id}/acs").as_deref(),
+            endpoint("/api/find?q={}").as_deref(),
+            Some("/api/find?q={}")
+        );
+        assert_eq!(
+            endpoint("https://api.example.net/saml/{}/acs").as_deref(),
             Some("https://api.example.net/saml/{}/acs")
         );
     }
 
     #[test]
-    fn a_page_names_its_scripts_and_preloads() {
-        let html = r#"<html><head><base href="/app/">
-            <script src="static/js/main.3f9a1c.js" defer></script>
-            <script type=module src=/assets/index-Bx1.js></script>
-            <link rel="modulepreload" href="/assets/vendor-9a.js">
-            <link rel="preload" as="style" href="/x.css">
-            <script src="https://www.googletagmanager.com/gtm.js?id=1"></script>
-            <script id="__NEXT_DATA__" type="application/json">{"api":"/api/session"}</script>
-            </head></html>"#;
-        let page = page(html, &url("https://app.example.com/login"));
-        let scripts: Vec<&str> = page.scripts.iter().map(Url::as_str).collect();
-        assert_eq!(
-            scripts,
-            [
-                "https://app.example.com/app/static/js/main.3f9a1c.js",
-                "https://app.example.com/assets/index-Bx1.js",
-                "https://www.googletagmanager.com/gtm.js?id=1",
-                "https://app.example.com/assets/vendor-9a.js",
-            ]
-        );
-        assert!(is_third_party(&page.scripts[2]));
-        assert_eq!(found(&page.inline), ["/api/session"]);
-    }
-
-    #[test]
     fn chunks_are_found_however_the_bundler_names_them() {
-        let main = url("https://app.example.com/app/static/js/main.3f9a.js");
+        let main = "https://app.example.com/app/static/js/main.3f9a.js";
         let js = r#"r.u=e=>"static/js/"+e+"."+{112:"0a4d1c",87:"ffe001"}[e]+".chunk.js";
             import("./Settings-Aa1.js");n="/_next/static/chunks/pages/admin-77.js";
-            x="https://cdn.other.net/lib.js";y="main.3f9a.js";"#;
-        let all: Vec<String> = chunks(js, &main).into_iter().map(String::from).collect();
+            x="https://cdn.other.net/lib.js";y="main.3f9a.js";z="https://cdn.example.net/a/b.js?v=2";
+            m={"./af.js":42678,"./ar.js":8627};l="chart.js";t=".js";"#;
         assert_eq!(
-            all,
+            chunk_names(js, main, &["cdn.example.net"]),
             [
                 "https://app.example.com/_next/static/chunks/pages/admin-77.js",
                 "https://app.example.com/app/static/js/112.0a4d1c.chunk.js",
                 "https://app.example.com/app/static/js/87.ffe001.chunk.js",
                 "https://app.example.com/app/static/js/Settings-Aa1.js",
+                "https://cdn.example.net/a/b.js?v=2",
             ]
         );
-        let next = url("https://x.example/_next/static/BUILD/_buildManifest.js");
-        let all = chunks(r#"{"/admin":["static/chunks/pages/admin-1.js"]}"#, &next);
         assert_eq!(
-            all[0].as_str(),
-            "https://x.example/_next/static/chunks/pages/admin-1.js"
+            chunk_names(
+                r#"{"/admin":["static/chunks/pages/admin-1.js"]}"#,
+                "https://x.example/_next/static/BUILD/_buildManifest.js",
+                &[]
+            ),
+            ["https://x.example/_next/static/chunks/pages/admin-1.js"]
+        );
+    }
+
+    #[test]
+    fn webpack_chunks_come_from_its_public_path() {
+        let js = r#"t.p="https://cdn.example.net/build/";t.u=e=>e+".9f.js";t.e(7).then(x)"#;
+        assert_eq!(
+            chunk_names(js, "https://app.example.com/js/main.js", &[]),
+            ["https://cdn.example.net/build/7.9f.js"]
         );
     }
 
@@ -837,17 +813,5 @@ mod tests {
         ] {
             assert!(!is_interesting(no), "{no}");
         }
-    }
-
-    #[test]
-    fn character_references_are_read_once() {
-        assert_eq!(decode_entities("/a?x=1&amp;y=2"), "/a?x=1&y=2");
-        assert_eq!(decode_entities("&amp;quot;"), "&quot;");
-        assert_eq!(decode_entities("&#x2F;api&#47;v1"), "/api/v1");
-        assert_eq!(
-            decode_entities("a&b; &unknown; &#0; &"),
-            "a&b; &unknown; &#0; &"
-        );
-        assert_eq!(decode_entities("&lt;&gt;&apos;"), "<>'");
     }
 }

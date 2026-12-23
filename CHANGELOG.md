@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.0.0 - 2026-12-23
+
+Your file from 0.1 or 0.2 is taken over. The first complete look at each page after the update
+only learns what this version reads better: it shows it once, sends no alert and exits `0`.
+An older jsdelta cannot open the file afterwards.
+
+Reading scripts:
+
+- Scripts are now split into tokens the way JavaScript does it. Before, one quote in a comment
+  or a regular expression could hide everything up to the next one. In 11 large bundles, 0.2.0
+  missed up to 60% of the strings; now all of them are found, compared with the acorn parser.
+- `"/users/"+id+"/posts"` and `"/users/".concat(id,"/posts")` are one endpoint,
+  `/users/{}/posts`, as `/users/${id}/posts` always was. `${base}/users` is found as `/users`.
+- The HTTP method is shown when the call says it: `/api/users/{}  DELETE`.
+- `ws://` and `wss://` addresses, GraphQL operations Relay left on the server, and constants in
+  `JSON.parse('...')`.
+- Webpack chunks that have a name are asked for by that name, not by their number, and from
+  webpack's public path when it is on another host.
+- Chunks named in inline scripts are followed, also in what Next.js streams to the page.
+- Scripts in HTML comments and in `data-src` are no longer asked for.
+
+Watching:
+
+- A chunk that could not be read (a timeout, HTTP 500) makes the look incomplete. Before, it was
+  left out silently and its endpoints were news once it loaded again.
+- Endpoints that disappear are shown as gone, and as back when they return. That is not news:
+  no alert, exit code `0`.
+- A page without any JavaScript, such as a login page or a bot check, is `NOT CHECKED` instead
+  of a first look with nothing in it.
+- More scripts than the limit is an incomplete look. The limit is 1000 and can be set for each
+  page with `--max-scripts`; it was 400.
+- `--third-party` is a setting of the page, given to `add`. `run` and `watch` no longer take it:
+  a run without it after one with it would have mixed two different looks.
+
+New commands and options:
+
+- `diff BEFORE AFTER` compares two builds: folders, scripts, pages or files of `scan --json`.
+- `scan` reads a folder or script on this computer too; `--plain` prints only the endpoints.
+- `show PAGE` lists everything known about a page, `--gone` what is no longer there.
+- `run PAGE...`, `add --from FILE`, `demo`, and an overview when no command is given.
+- JSON and webhooks have `methods`; `run --json` has `gone`, `back` and `learned`.
+- Programs for macOS, on Apple silicon and Intel.
+
 ## 0.2.0 - 2026-12-21
 
 - Exit codes follow the Kindware contract: `0` nothing new, `3` new endpoints, `2` a page or

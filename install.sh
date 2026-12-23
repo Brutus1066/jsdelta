@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the newest jsdelta for Linux, so that it runs from any terminal.
+# Installs the newest jsdelta for Linux or macOS, so that it runs from any terminal.
 #   curl -fsSL https://raw.githubusercontent.com/Brutus1066/jsdelta/main/install.sh | sh
 # It goes to ~/.local/bin, or to the folder in JSDELTA_DIR. Run it again to update.
 set -eu
@@ -9,7 +9,11 @@ dir=${JSDELTA_DIR:-$HOME/.local/bin}
 
 fail() { echo "error: $*" >&2; exit 1; }
 
-[ "$(uname -s)" = Linux ] || fail "this installer is for Linux. Elsewhere: cargo install jsdelta --locked"
+case $(uname -s) in
+  Linux) system=linux ;;
+  Darwin) system=macos ;;
+  *) fail "this installer is for Linux and macOS. Elsewhere: cargo install jsdelta --locked" ;;
+esac
 case $(uname -m) in
   x86_64 | amd64) arch=x64 ;;
   aarch64 | arm64) arch=arm64 ;;
@@ -28,7 +32,7 @@ fi
 tag=${latest##*/}
 case $tag in v[0-9]*) ;; *) fail "could not find the newest release" ;; esac
 
-file="jsdelta-$tag-linux-$arch.tar.gz"
+file="jsdelta-$tag-$system-$arch.tar.gz"
 base="https://github.com/$repo/releases/download/$tag"
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
@@ -48,11 +52,11 @@ fi
 
 tar xzf "$temp/$file" -C "$temp"
 mkdir -p "$dir"
-install -m 755 "$temp/jsdelta-$tag-linux-$arch/jsdelta" "$dir/jsdelta"
+install -m 755 "$temp/jsdelta-$tag-$system-$arch/jsdelta" "$dir/jsdelta"
 
 echo "Installed $("$dir/jsdelta" --version) in $dir"
 case ":$PATH:" in
-  *":$dir:"*) echo "Try: jsdelta add https://app.example.com" ;;
+  *":$dir:"*) echo "Try: jsdelta demo" ;;
   *) echo "Add it to your PATH, then open a new terminal:"
      echo "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.profile" ;;
 esac

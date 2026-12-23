@@ -30,6 +30,7 @@ fn data(rows: &[EndpointRow]) -> Map<String, Value> {
                 "endpoint": r.endpoint,
                 "file": r.file,
                 "first_seen": r.first_seen,
+                "methods": r.methods,
             })
         })
         .collect();
@@ -50,9 +51,13 @@ fn messages(rows: &[EndpointRow]) -> Vec<(String, Vec<EndpointRow>)> {
             } else {
                 " "
             };
+            let mut text = format!(" {mark} {}", row.endpoint);
+            if !row.methods.is_empty() {
+                text.push_str(&format!("  {}", row.methods.join(" ")));
+            }
             Line {
                 group: row.target.clone(),
-                text: kindware_core::text::plain(&format!(" {mark} {}", row.endpoint)),
+                text: kindware_core::text::plain(&text),
                 item: row.clone(),
             }
         })
@@ -117,7 +122,9 @@ pub fn send_test(post: &dyn Post, channel: &Channel) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crawl::Found;
     use crate::http::fake::Fake;
+    use crate::store::Given;
 
     const HOOK: &str = "https://hook.example/x";
 
@@ -127,6 +134,7 @@ mod tests {
             endpoint: format!("/api/v2/resource-{n:03}/items"),
             first_seen: "t".into(),
             file: "f".into(),
+            ..EndpointRow::default()
         }
     }
 
@@ -156,10 +164,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("s.db")).unwrap();
         let t = "https://app.example.com/";
-        store.add_target(t, &[], "t0").unwrap();
+        store.add_target(t, &Given::default(), "t0").unwrap();
         let id = store.add_channel("webhook", HOOK, "").unwrap();
-        let found = vec![("/api/admin".to_string(), "f.js".to_string())];
-        store.record(t, &found, "t1", true).unwrap();
+        let at = Found {
+            file: "f.js".into(),
+            methods: ["POST".to_string()].into(),
+        };
+        let found = [("/api/admin".to_string(), at)].into();
+        store.record(t, &found, "t1", true, true).unwrap();
 
         let web = Fake::default();
         web.answer("https://hook.example/", 500, "");
@@ -173,7 +185,12 @@ mod tests {
         let posted = web.posted.lock().unwrap();
         let body: Value = serde_json::from_str(&posted[0].1).unwrap();
         assert_eq!(body["new"][0]["endpoint"], "/api/admin");
-        assert!(body["text"].as_str().unwrap().contains("! /api/admin"));
+        assert!(
+            body["text"]
+                .as_str()
+                .unwrap()
+                .contains("! /api/admin  POST")
+        );
         drop(posted);
         assert!(send_pending(&mut store, &web).unwrap().is_empty());
         assert!(store.pending(id).unwrap().is_empty());
